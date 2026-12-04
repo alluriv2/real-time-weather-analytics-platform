@@ -75,6 +75,29 @@ services:
     mem_limit: 192m
     profiles: [medallion]
 
+  producer-v2:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.raw_producer]
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    mem_limit: 160m
+    profiles: [medallion]
+
+  # One-off: sends the full station history to the raw topic.
+  # Run by hand, once: docker compose --profile medallion-backfill run --rm backfill-v2
+  backfill-v2:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.raw_producer, --backfill]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 192m
+    profiles: [medallion-backfill]
+
   kafka:
     image: apache/kafka:4.3.1
     environment:

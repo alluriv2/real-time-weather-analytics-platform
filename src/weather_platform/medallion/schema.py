@@ -3,7 +3,7 @@
 Every statement is idempotent, so this module can run on every start.
 
 Layers:
-    bronze  raw Kafka messages, exactly as received (append-only)
+    bronze  station log lines, exactly as written (append-only)
     silver  cleaned, typed, one row per (station, dt), plus rejects
     gold    tables shaped for the API and dashboard
     ops     pipeline bookkeeping (watermarks and checkpoints)
@@ -24,21 +24,28 @@ BRONZE_SQL = (
     """
     CREATE TABLE IF NOT EXISTS bronze.weather_raw (
         id BIGSERIAL PRIMARY KEY,
-        kafka_topic TEXT NOT NULL,
-        kafka_partition INTEGER NOT NULL,
-        kafka_offset BIGINT NOT NULL,
-        kafka_key TEXT,
-        kafka_timestamp TIMESTAMPTZ,
 
-        -- Parsed message when it is valid JSON; the original text when not.
-        payload JSONB,
-        payload_text TEXT,
+        -- The line exactly as it appears in the station's log file.
+        -- raw_bytes is used only when the line is not valid UTF-8 text
+        -- or contains a NUL byte, which a TEXT column cannot hold.
+        raw_line TEXT,
+        raw_bytes BYTEA,
 
-        ingestion_mode TEXT,
+        -- Where the line came from (describes the line, never changes it)
+        station TEXT NOT NULL,
+        source_file TEXT NOT NULL,
+        line_number BIGINT NOT NULL,
+        ingestion_mode TEXT NOT NULL,
+        published_at TIMESTAMPTZ,
+
+        kafka_topic TEXT,
+        kafka_partition INTEGER,
+        kafka_offset BIGINT,
         ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 
-        UNIQUE (kafka_topic, kafka_partition, kafka_offset),
-        CHECK (payload IS NOT NULL OR payload_text IS NOT NULL)
+        -- Each source line is stored once, however often it is sent.
+        UNIQUE (station, source_file, line_number),
+        CHECK (raw_line IS NOT NULL OR raw_bytes IS NOT NULL)
     );
     """,
 )
@@ -190,6 +197,14 @@ OPS_SQL = (
     CREATE TABLE IF NOT EXISTS ops.transform_state (
         layer TEXT PRIMARY KEY,
         last_bronze_id BIGINT NOT NULL DEFAULT 0,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ops.source_checkpoint (
+        station TEXT PRIMARY KEY,
+        source_file TEXT NOT NULL,
+        lines_published BIGINT NOT NULL,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
     """,

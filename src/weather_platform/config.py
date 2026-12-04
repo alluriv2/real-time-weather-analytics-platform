@@ -184,22 +184,21 @@ CONSUMER_STALL_TIMEOUT_SECONDS = max(
 # ---------------------------------------------------------
 # Medallion pipeline (Kafka)
 # ---------------------------------------------------------
-# The bronze consumer reads the live topic plus a separate backfill
-# topic, under its own consumer group so the live consumer is unaffected.
+# The raw producer sends every station log line, unchanged, to its own
+# topic. Only the bronze consumer reads it, under its own consumer group,
+# so the live producer, topic and consumer are unaffected.
 
-MEDALLION_BACKFILL_TOPIC = os.getenv(
-    "MEDALLION_BACKFILL_TOPIC",
-    "weather-backfill-v2",
+MEDALLION_RAW_TOPIC = os.getenv(
+    "MEDALLION_RAW_TOPIC",
+    "weather-raw-v2",
 )
 
-MEDALLION_KAFKA_TOPICS = [
-    topic.strip()
-    for topic in os.getenv(
-        "MEDALLION_KAFKA_TOPICS",
-        f"{KAFKA_TOPIC},{MEDALLION_BACKFILL_TOPIC}",
-    ).split(",")
-    if topic.strip()
-]
+# Pause between station files during the one-off backfill, to be gentle
+# with the station server.
+MEDALLION_BACKFILL_FILE_PAUSE_SECONDS = max(
+    0.0,
+    float(os.getenv("MEDALLION_BACKFILL_FILE_PAUSE_SECONDS", "0.5")),
+)
 
 MEDALLION_CONSUMER_GROUP = os.getenv(
     "MEDALLION_CONSUMER_GROUP",

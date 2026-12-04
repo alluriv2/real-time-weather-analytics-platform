@@ -1,4 +1,3 @@
-import json
 import unittest
 from unittest.mock import MagicMock
 
@@ -6,11 +5,20 @@ from confluent_kafka import KafkaError, KafkaException
 
 from weather_platform.medallion.bronze_consumer import (
     bronze_row,
-    ingestion_mode_for,
-    parse_payload,
+    raw_content,
     split_batch,
     write_bronze_batch,
 )
+
+LINE = b'{"dt":"2026-12-03T23:40:00-0500","temps_avg_f":41.2}'
+
+HEADERS = [
+    ("station", b"wx_waverly"),
+    ("source_file", b"20261203.txt"),
+    ("line_number", b"1421"),
+    ("ingestion_mode", b"live"),
+    ("published_at", b"2026-12-04T04:41:05+00:00"),
+]
 
 
 class FakeError:
@@ -22,26 +30,20 @@ class FakeError:
 
 
 class FakeMessage:
-    def __init__(
-        self,
-        value=b"{}",
-        topic="live",
-        partition=0,
-        offset=0,
-        key=b"wx_waverly|2026-01-01T00:00:00",
-        timestamp=(1, 1767225600000),
-        error=None,
-    ):
+    def __init__(self, value=LINE, headers=HEADERS, topic="weather-raw-v2",
+                 partition=0, offset=7, error=None):
         self._value = value
+        self._headers = headers
         self._topic = topic
         self._partition = partition
         self._offset = offset
-        self._key = key
-        self._timestamp = timestamp
         self._error = error
 
     def value(self):
         return self._value
+
+    def headers(self):
+        return self._headers
 
     def topic(self):
         return self._topic
@@ -52,88 +54,56 @@ class FakeMessage:
     def offset(self):
         return self._offset
 
-    def key(self):
-        return self._key
-
-    def timestamp(self):
-        return self._timestamp
-
     def error(self):
         return self._error
 
 
-class ParsePayloadTests(unittest.TestCase):
-    def test_valid_json_object_goes_to_payload(self):
-        raw = json.dumps({"station": "wx_waverly", "dt": "x"}).encode()
-        payload, text = parse_payload(raw)
-        self.assertEqual(json.loads(payload)["station"], "wx_waverly")
-        self.assertIsNone(text)
+class RawContentTests(unittest.TestCase):
+    def test_line_is_stored_exactly(self):
+        line = b'  {"a": 1,   "b":"x"}\r'
+        raw_line, raw_bytes = raw_content(line)
+        self.assertEqual(raw_line.encode("utf-8"), line)
+        self.assertIsNone(raw_bytes)
 
-    def test_broken_json_is_kept_as_text(self):
-        payload, text = parse_payload(b'{"station": ')
-        self.assertIsNone(payload)
-        self.assertEqual(text, '{"station": ')
+    def test_broken_json_is_stored_unchanged(self):
+        raw_line, raw_bytes = raw_content(b'{"station": ')
+        self.assertEqual(raw_line, '{"station": ')
+        self.assertIsNone(raw_bytes)
 
-    def test_json_that_is_not_an_object_is_kept_as_text(self):
-        payload, text = parse_payload(b"[1, 2]")
-        self.assertIsNone(payload)
-        self.assertEqual(text, "[1, 2]")
+    def test_blank_line_is_kept(self):
+        self.assertEqual(raw_content(b""), ("", None))
 
-    def test_nul_character_is_kept_as_text(self):
-        raw = b'{"hostname": "a\\u0000b"}'
-        payload, text = parse_payload(raw)
-        self.assertIsNone(payload)
-        self.assertEqual(text, raw.decode())
+    def test_nul_byte_goes_to_raw_bytes(self):
+        line = b'{"h":"a\x00b"}'
+        raw_line, raw_bytes = raw_content(line)
+        self.assertIsNone(raw_line)
+        self.assertEqual(raw_bytes, line)
 
-    def test_invalid_utf8_is_kept_as_text(self):
-        payload, text = parse_payload(b'{"a": "\xff"}')
-        self.assertIsNone(payload)
-        self.assertIsNotNone(text)
-
-    def test_empty_message_is_kept_as_empty_text(self):
-        payload, text = parse_payload(None)
-        self.assertIsNone(payload)
-        self.assertEqual(text, "")
-
-
-class IngestionModeTests(unittest.TestCase):
-    def test_backfill_topic_is_backfill(self):
-        self.assertEqual(
-            ingestion_mode_for("bf", '{"ingestion_mode": "live"}', "bf"),
-            "backfill",
-        )
-
-    def test_payload_tag_is_used_on_live_topic(self):
-        self.assertEqual(
-            ingestion_mode_for("live", '{"ingestion_mode": "backfill"}', "bf"),
-            "backfill",
-        )
-
-    def test_untagged_live_message_is_live(self):
-        self.assertEqual(ingestion_mode_for("live", "{}", "bf"), "live")
-        self.assertEqual(ingestion_mode_for("live", None, "bf"), "live")
+    def test_invalid_utf8_goes_to_raw_bytes(self):
+        line = b'{"a":"\xff"}'
+        raw_line, raw_bytes = raw_content(line)
+        self.assertIsNone(raw_line)
+        self.assertEqual(raw_bytes, line)
 
 
 class BronzeRowTests(unittest.TestCase):
-    def test_row_keeps_kafka_position_and_key(self):
-        row = bronze_row(
-            FakeMessage(topic="live", partition=2, offset=41),
-            backfill_topic="bf",
-        )
-        self.assertEqual(row["kafka_topic"], "live")
-        self.assertEqual(row["kafka_partition"], 2)
-        self.assertEqual(row["kafka_offset"], 41)
-        self.assertEqual(row["kafka_key"], "wx_waverly|2026-01-01T00:00:00")
-        self.assertEqual(row["kafka_timestamp"].year, 2026)
+    def test_row_takes_source_from_headers(self):
+        row = bronze_row(FakeMessage())
+        self.assertEqual(row["raw_line"].encode("utf-8"), LINE)
+        self.assertEqual(row["station"], "wx_waverly")
+        self.assertEqual(row["source_file"], "20261203.txt")
+        self.assertEqual(row["line_number"], 1421)
         self.assertEqual(row["ingestion_mode"], "live")
+        self.assertEqual(row["published_at"].year, 2026)
+        self.assertEqual(row["kafka_offset"], 7)
 
-    def test_missing_key_and_timestamp_are_allowed(self):
-        row = bronze_row(
-            FakeMessage(key=None, timestamp=(0, -1)),
-            backfill_topic="bf",
-        )
-        self.assertIsNone(row["kafka_key"])
-        self.assertIsNone(row["kafka_timestamp"])
+    def test_message_without_headers_is_kept_by_kafka_position(self):
+        row = bronze_row(FakeMessage(headers=None, partition=2, offset=99))
+        self.assertEqual(row["station"], "unknown")
+        self.assertEqual(row["source_file"], "kafka:weather-raw-v2:2")
+        self.assertEqual(row["line_number"], 99)
+        self.assertEqual(row["ingestion_mode"], "unknown")
+        self.assertEqual(row["raw_line"].encode("utf-8"), LINE)
 
 
 class SplitBatchTests(unittest.TestCase):
@@ -145,9 +115,8 @@ class SplitBatchTests(unittest.TestCase):
         self.assertTrue(waiting)
 
     def test_other_kafka_errors_raise(self):
-        bad = FakeMessage(error=FakeError(KafkaError._TRANSPORT))
         with self.assertRaises(KafkaException):
-            split_batch([bad])
+            split_batch([FakeMessage(error=FakeError(KafkaError._TRANSPORT))])
 
 
 class WriteBronzeBatchTests(unittest.TestCase):
@@ -156,7 +125,6 @@ class WriteBronzeBatchTests(unittest.TestCase):
         rows = [{"a": 1}, {"a": 2}]
         write_bronze_batch(conn, rows)
         cursor = conn.cursor.return_value.__enter__.return_value
-        cursor.executemany.assert_called_once()
         self.assertEqual(cursor.executemany.call_args[0][1], rows)
         conn.commit.assert_called_once()
 

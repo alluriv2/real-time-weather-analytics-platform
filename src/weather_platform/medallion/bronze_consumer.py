@@ -1,17 +1,16 @@
-"""Land every Kafka message, unchanged, in bronze.weather_raw.
+"""Store every raw station line from Kafka in bronze.weather_raw, unchanged.
 
-This consumer only writes bronze. Cleaning and shaping happen later in
-the transform job (bronze -> silver -> gold), so nothing is ever dropped
-here: messages that are not valid JSON are kept as text.
+The message body is the exact line from the station's log file; the
+headers say where it came from. Nothing is parsed or cleaned here: that
+is the silver layer's job.
 
-It reads the live topic and the backfill topic under its own consumer
-group, so the live consumer and database are unaffected.
+Reads only the raw topic, under its own consumer group, so the live
+consumer and database are unaffected.
 """
-import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 
 import psycopg
 from confluent_kafka import Consumer, KafkaError, KafkaException
@@ -21,9 +20,8 @@ from weather_platform.config import (
     CONSUMER_BATCH_TIMEOUT_SECONDS,
     CONSUMER_STALL_TIMEOUT_SECONDS,
     KAFKA_BOOTSTRAP_SERVERS,
-    MEDALLION_BACKFILL_TOPIC,
     MEDALLION_CONSUMER_GROUP,
-    MEDALLION_KAFKA_TOPICS,
+    MEDALLION_RAW_TOPIC,
     POSTGRES_V2_CONFIG,
 )
 from weather_platform.consumer import StallWatchdog, kafka_offsets_after
@@ -32,26 +30,30 @@ from weather_platform.medallion.schema import create_medallion_schema
 
 BRONZE_INSERT_SQL = """
 INSERT INTO bronze.weather_raw (
+    raw_line,
+    raw_bytes,
+    station,
+    source_file,
+    line_number,
+    ingestion_mode,
+    published_at,
     kafka_topic,
     kafka_partition,
-    kafka_offset,
-    kafka_key,
-    kafka_timestamp,
-    payload,
-    payload_text,
-    ingestion_mode
+    kafka_offset
 )
 VALUES (
+    %(raw_line)s,
+    %(raw_bytes)s,
+    %(station)s,
+    %(source_file)s,
+    %(line_number)s,
+    %(ingestion_mode)s,
+    %(published_at)s,
     %(kafka_topic)s,
     %(kafka_partition)s,
-    %(kafka_offset)s,
-    %(kafka_key)s,
-    %(kafka_timestamp)s,
-    %(payload)s,
-    %(payload_text)s,
-    %(ingestion_mode)s
+    %(kafka_offset)s
 )
-ON CONFLICT (kafka_topic, kafka_partition, kafka_offset) DO NOTHING;
+ON CONFLICT (station, source_file, line_number) DO NOTHING;
 """
 
 
@@ -59,80 +61,67 @@ ON CONFLICT (kafka_topic, kafka_partition, kafka_offset) DO NOTHING;
 # Message -> bronze row
 # ---------------------------------------------------------
 
-def decode_text(raw):
-    """Decode bytes as UTF-8 without ever failing."""
-    if raw is None:
-        return None
-    if isinstance(raw, str):
-        return raw
-    return raw.decode("utf-8", errors="replace")
-
-
-def parse_payload(raw_value):
+def raw_content(value):
     """
-    Return (payload_json, payload_text).
+    Return (raw_line, raw_bytes) for a message body, unchanged.
 
-    payload_json is the original JSON text when it is a valid JSON
-    object that PostgreSQL's JSONB can store; otherwise payload_text
-    holds the message exactly as received (decoded as UTF-8).
+    The line is stored as text when it is valid UTF-8 without NUL bytes
+    (always the case for normal station lines); otherwise the exact bytes
+    are stored instead, since a TEXT column cannot hold them.
     """
-    text = decode_text(raw_value)
-
-    if text is None:
-        return None, ""
-
-    try:
-        if isinstance(raw_value, bytes):
-            raw_value.decode("utf-8")
-        parsed = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None, text
-
-    # JSONB cannot store the NUL character, so keep such messages as text.
-    if not isinstance(parsed, dict) or "\\u0000" in text or "\x00" in text:
-        return None, text
-
-    return text, None
-
-
-def ingestion_mode_for(topic, payload_text_or_json, backfill_topic):
-    if topic == backfill_topic:
-        return "backfill"
-    if payload_text_or_json:
+    if value is None:
+        value = b""
+    if b"\x00" not in value:
         try:
-            mode = json.loads(payload_text_or_json).get("ingestion_mode")
-        except (json.JSONDecodeError, AttributeError):
-            mode = None
-        if mode:
-            return str(mode)
-    return "live"
+            return value.decode("utf-8"), None
+        except UnicodeDecodeError:
+            pass
+    return None, bytes(value)
 
 
-def kafka_timestamp(msg):
+def header_map(msg):
+    headers = {}
+    for key, value in msg.headers() or []:
+        if value is not None:
+            headers[key] = value.decode("utf-8", errors="replace")
+    return headers
+
+
+def parse_timestamp(value):
+    if not value:
+        return None
     try:
-        timestamp_type, value = msg.timestamp()
-    except (TypeError, ValueError):
+        return datetime.fromisoformat(value)
+    except ValueError:
         return None
-    if not value or value < 0:
-        return None
-    return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
 
 
-def bronze_row(msg, backfill_topic=MEDALLION_BACKFILL_TOPIC):
-    payload, payload_text = parse_payload(msg.value())
+def bronze_row(msg):
+    raw_line, raw_bytes = raw_content(msg.value())
+    headers = header_map(msg)
+
+    try:
+        line_number = int(headers["line_number"])
+        station = headers["station"]
+        source_file = headers["source_file"]
+    except (KeyError, ValueError):
+        # Not from the raw producer. Keep it anyway, identified by its
+        # Kafka position, so nothing is lost and nothing blocks.
+        station = headers.get("station") or "unknown"
+        source_file = f"kafka:{msg.topic()}:{msg.partition()}"
+        line_number = msg.offset()
+
     return {
+        "raw_line": raw_line,
+        "raw_bytes": raw_bytes,
+        "station": station,
+        "source_file": source_file,
+        "line_number": line_number,
+        "ingestion_mode": headers.get("ingestion_mode") or "unknown",
+        "published_at": parse_timestamp(headers.get("published_at")),
         "kafka_topic": msg.topic(),
         "kafka_partition": msg.partition(),
         "kafka_offset": msg.offset(),
-        "kafka_key": decode_text(msg.key()),
-        "kafka_timestamp": kafka_timestamp(msg),
-        "payload": payload,
-        "payload_text": payload_text,
-        "ingestion_mode": ingestion_mode_for(
-            msg.topic(),
-            payload,
-            backfill_topic,
-        ),
     }
 
 
@@ -157,9 +146,9 @@ def split_batch(messages):
     """
     Separate data messages from Kafka error events.
 
-    Returns (data_messages, waiting) where waiting is True when a topic
-    does not exist yet (the backfill topic before its first run).
-    Any other Kafka error is raised.
+    Returns (data_messages, waiting); waiting is True when the topic does
+    not exist yet (before the raw producer's first message). Any other
+    Kafka error is raised.
     """
     data = []
     waiting = False
@@ -187,9 +176,9 @@ def main():
         "auto.offset.reset": "earliest",
         "enable.auto.commit": False,
     })
-    consumer.subscribe(MEDALLION_KAFKA_TOPICS)
+    consumer.subscribe([MEDALLION_RAW_TOPIC])
 
-    print(f"Bronze consumer reading: {', '.join(MEDALLION_KAFKA_TOPICS)}")
+    print(f"Bronze consumer reading: {MEDALLION_RAW_TOPIC}")
     print(f"Consumer group: {MEDALLION_CONSUMER_GROUP}")
 
     warned_waiting = False
@@ -229,9 +218,8 @@ def main():
 
                     if waiting and not warned_waiting:
                         print(
-                            "A subscribed topic does not exist yet "
-                            "(normal before the first backfill); "
-                            "continuing with the others."
+                            "The raw topic does not exist yet; waiting "
+                            "for the raw producer's first message."
                         )
                         warned_waiting = True
 
@@ -242,21 +230,16 @@ def main():
                     write_bronze_batch(conn, rows)
 
                     # Commit Kafka offsets only after PostgreSQL commits.
-                    # A crash in between replays the batch, and the
-                    # ON CONFLICT clause makes that replay harmless.
+                    # A crash in between replays the batch; the unique
+                    # (station, source_file, line_number) makes that safe.
                     consumer.commit(
                         offsets=kafka_offsets_after(data),
                         asynchronous=False,
                     )
-
-                    non_json = sum(1 for row in rows if row["payload"] is None)
-                    print(
-                        f"Landed {len(rows)} messages in bronze"
-                        + (f" ({non_json} kept as text)" if non_json else "")
-                    )
+                    print(f"Stored {len(rows)} raw line(s) in bronze")
 
                 except Exception as exc:
-                    print(f"Error landing batch in bronze: {exc}")
+                    print(f"Error storing batch in bronze: {exc}")
                     print(
                         "Stopping; uncommitted Kafka offsets will be "
                         "replayed safely on restart."
