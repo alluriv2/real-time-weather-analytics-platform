@@ -74,6 +74,8 @@ if [[ "$ENABLE_MEDALLION" == true ]]; then
     docker compose --profile medallion run --rm medallion-init
     echo "==> Starting the bronze consumer and the raw producer"
     docker compose --profile medallion up -d consumer-v2 producer-v2
+    echo "==> Starting the silver transform"
+    docker compose --profile medallion up -d silver-v2
     echo "    (Full history, once: docker compose --profile medallion-backfill run --rm backfill-v2)"
 fi
 if [[ "$ENABLE_TOOLS" == true ]]; then

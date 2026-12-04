@@ -86,6 +86,15 @@ services:
     mem_limit: 160m
     profiles: [medallion]
 
+  silver-v2:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.silver]
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+    mem_limit: 192m
+    profiles: [medallion]
+
   # One-off: sends the full station history to the raw topic.
   # Run by hand, once: docker compose --profile medallion-backfill run --rm backfill-v2
   backfill-v2:

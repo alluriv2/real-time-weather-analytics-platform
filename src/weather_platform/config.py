@@ -205,6 +205,18 @@ MEDALLION_CONSUMER_GROUP = os.getenv(
     "weather-bronze-v2",
 )
 
+# Silver transform: how many bronze lines per transaction, and how long
+# to wait between passes once caught up.
+SILVER_BATCH_SIZE = max(
+    1,
+    int(os.getenv("SILVER_BATCH_SIZE", "5000")),
+)
+
+SILVER_INTERVAL_SECONDS = max(
+    1.0,
+    float(os.getenv("SILVER_INTERVAL_SECONDS", "30")),
+)
+
 # /health/data reports unhealthy when the newest write to weather_latest
 # is older than this.
 DATA_STALE_SECONDS = max(
