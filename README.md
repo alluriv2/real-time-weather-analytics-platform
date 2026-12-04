@@ -26,6 +26,7 @@
 | **Delivery guarantees** | At-least-once delivery with idempotent writes. The consumer reads a batch, commits one PostgreSQL transaction, then commits the Kafka offsets, so a failed batch replays and a duplicate batch changes nothing. Batches are 1,000 records |
 | **Recovery** | On startup the platform compares source, producer, consumer and database timestamps and republishes only the window that is missing. Ingestion progress is stored in PostgreSQL |
 | **Data freshness** | A consumer watchdog restarts a consumer that loses its Kafka group, and `/health/data` returns 503 when the newest write is stale, so an external uptime monitor can catch a silent data stall |
+| **Medallion pipeline** | A second pipeline beside the live one, in its own database: **bronze** keeps every station line exactly as received, **silver** parses, flags and deduplicates it, **gold** builds the dashboard tables. Built, validated against the live pipeline and rehearsed locally; server rollout in progress (see [Medallion pipeline](#medallion-pipeline)) |
 | **CI/CD** | GitHub Actions runs a syntax check, unit tests, Compose validation and an image build on every push and pull request. When CI passes on `main`, a second workflow deploys to Lightsail over SSH with a fast-forward-only pull |
 | **Security** | Secrets stay out of Git (server-managed `.env`, GitHub Secrets). The server uses a read-only deploy key and a pinned SSH host key. Only HTTP, HTTPS and SSH are open. PostgreSQL and Kafka are private. HTTPS comes from Let's Encrypt, and Prometheus and Kafka UI sit behind authentication |
 | **Stack** | Python 3.12 · Apache Kafka · PostgreSQL · FastAPI · Plotly Dash · Gunicorn · Nginx · Docker Compose · AWS Lightsail · GitHub Actions · Prometheus · Grafana |
@@ -96,6 +97,157 @@ Internet --> Lightsail firewall --> Nginx :80/:443 --> Dash :8050
 | Grafana | Displays the provisioned platform monitoring dashboard. |
 | Kafka UI | Provides an optional authenticated interface for Kafka topics, consumer groups, offsets, and messages. |
 
+## Medallion pipeline
+
+> **Status:** merged to `main` and validated locally (bronze, silver, gold and API all match the live pipeline). On the server it is being rolled out beside the live stack; the dashboard still reads the live pipeline until the cutover.
+
+The medallion pipeline is a second, independent copy of the data path. It runs
+next to the live stack in its own PostgreSQL container (`postgres-v2`), shares
+the same Kafka broker, and is filled entirely from the station log files. It
+never reads or writes the live database.
+
+### Why
+
+- **Bronze keeps the raw data.** Every line the station server writes is stored
+  exactly as received, one line per row, including lines that are not valid
+  JSON. Nothing is reshaped or dropped on the way in, so any later rule can be
+  re-run over the full history.
+- **Silver makes cleaning rules explicit.** Bad readings are kept and labelled
+  instead of being silently averaged into charts or skipped.
+- **Gold is rebuilt, not patched.** The dashboard tables can be rebuilt from
+  silver at any time, and silver from bronze.
+
+### Layers
+
+| Layer | Table(s) | What it holds |
+| --- | --- | --- |
+| Bronze | `bronze.weather_raw` | The exact station line (`raw_line`, or `raw_bytes` if it is not valid UTF-8) with its station, source file and line number. Unique per station, file and line, so republishing a line changes nothing |
+| Silver | `silver.weather`, `silver.weather_rejects` | One parsed reading per station and minute, with pressure also in hPa and a list of `quality_flags`. Lines that cannot be parsed go to the rejects table with a reason |
+| Gold | `gold.weather_latest`, `gold.weather_aggregates` | Latest conditions and the day, week, month and year trend buckets, in the same shape the API already serves |
+| Ops | `ops.source_checkpoint`, `ops.transform_state` | How far the producer has read each station's files, and how far silver has read bronze |
+
+### Services
+
+All medallion services use the `medallion` Compose profile, so plain `./start`
+and the automatic deployment do not start them.
+
+| Service | Reads | Writes | Runs |
+| --- | --- | --- | --- |
+| `postgres-v2` | — | `bronze`, `silver`, `gold`, `ops` schemas in `local-data/postgres-v2` | Always |
+| `producer-v2` | Station log files, every `PRODUCER_POLL_SECONDS` | Kafka topic `weather-raw-v2`, one message per line | Always |
+| `backfill-v2` | Every station file from line 1 | `weather-raw-v2` | Once, by hand (profile `medallion-backfill`) |
+| `consumer-v2` | `weather-raw-v2` (group `weather-bronze-v2`) | `bronze.weather_raw` | Always |
+| `silver-v2` | New bronze rows since its checkpoint | `silver.*` | Every `SILVER_INTERVAL_SECONDS` (30), batches of `SILVER_BATCH_SIZE` (5,000) |
+| `gold-v2` | `silver.weather` | `gold.*` | Every `GOLD_INTERVAL_SECONDS` (60) |
+| `api-v2` | `gold.*`, `ops.*` | — | Always; becomes the dashboard's API at cutover |
+
+The Kafka message for each line carries the line itself as its value and the
+station, file and line number as headers. Kafka offsets are committed only
+after the bronze write commits, and silver writes its rows and its checkpoint
+in one transaction, so every step can be stopped and restarted safely.
+
+### Data-quality rules
+
+| Situation | Silver | Gold |
+| --- | --- | --- |
+| Calm wind (`dir_avg_deg = -1`) | Stored as empty, flagged `calm_no_direction` | Shown as N/A instead of `-1°` |
+| Impossible value (for example negative light, pressure far outside the range of real weather) | Kept, flagged `out_of_range:<column>` | Left out of averages and of the latest reading |
+| Same station and minute received twice | The later line wins | — |
+| Line that is not JSON, has no timestamp or no station | Written to `silver.weather_rejects` with the reason | — |
+
+Two examples from the real data: an East St pressure glitch in May 2025 and a
+Waverly light reading of −64,380 lux on 2026-06-15. The live pipeline averages
+these into its charts; gold leaves them out.
+
+The new pipeline is about one minute behind the live one, because silver and
+gold run on their own timers after the producer.
+
+### Run it
+
+```bash
+./start --medallion
+```
+
+This creates `local-data/postgres-v2`, starts `postgres-v2`, creates the
+schemas, then starts the producer, consumer, silver, gold and API services.
+`./start --all` does not include it.
+
+Load the full station history once:
+
+```bash
+docker compose --profile medallion-backfill run --rm backfill-v2
+```
+
+The backfill reads every file from the station servers with a short pause
+between files. Silver and gold catch up on their own afterwards.
+
+Connect to the new database from the host (local port `POSTGRES_V2_LOCAL_PORT`,
+default `55432`, bound to `127.0.0.1` only):
+
+```bash
+docker compose exec postgres-v2 psql -U weather_user -d weather_db
+```
+
+### Check progress
+
+`api-v2` reports how far each layer has got:
+
+```bash
+docker compose exec api-v2 python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8000/ingestion-status').read().decode())"
+```
+
+`silver_pending_lines` is the number of bronze lines silver has not processed
+yet; `0` means silver and gold are caught up.
+
+### Compare with the live API
+
+```bash
+docker compose --profile medallion run --rm --no-deps api-v2 \
+  python -m weather_platform.medallion.compare_api
+```
+
+The script calls `/latest` and `/history` (every window and station) on both
+APIs and lists the differences. Expected differences are a bucket or two at the
+edges of a window, when the two pipelines last refreshed a minute apart, and
+buckets that contain a flagged reading.
+
+### Cutover and rollback
+
+The dashboard reads whichever API `DASHBOARD_API_URL` names. Unset, it uses
+`API_BASE_URL` from `.env`, exactly as before.
+
+Switch the dashboard to the medallion pipeline:
+
+```bash
+DASHBOARD_API_URL=http://api-v2:8000 docker compose up -d --no-deps dashboard
+docker compose exec dashboard printenv API_BASE_URL
+```
+
+Roll back to the live pipeline:
+
+```bash
+docker compose up -d api producer consumer aggregator
+docker compose up -d --no-deps dashboard
+```
+
+`--no-deps` matters: the dashboard still lists the live `api` as a dependency,
+and without it Compose would start the live API again. While the dashboard is
+switched, any plain `docker compose up -d` without `DASHBOARD_API_URL` switches
+it back.
+
+### Rollout plan
+
+1. Check disk space and memory on Lightsail (bronze is about 3 GB for the full
+   history, plus write-ahead log; the new services add about 1.2 GB of memory
+   limits). Keep monitoring off during the backfill.
+2. `./start --medallion`, then run `backfill-v2` once and wait for
+   `silver_pending_lines` to reach `0`.
+3. Run `compare_api` on the server for a few days.
+4. Switch the dashboard to `api-v2`.
+5. After about a week, take a final `pg_dump` of the live database off the
+   instance, then stop and remove the live producer, consumer, aggregator, API
+   and database, and point the dashboard's dependency at `api-v2`.
+
 ## Repository structure
 
 ```text
@@ -120,12 +272,20 @@ Internet --> Lightsail firewall --> Nginx :80/:443 --> Dash :8050
 │       ├── ingestion_state.py
 │       ├── api.py
 │       ├── config.py
+│       ├── medallion/          # bronze, silver and gold pipeline
+│       │   ├── schema.py
+│       │   ├── raw_producer.py
+│       │   ├── bronze_consumer.py
+│       │   ├── silver.py
+│       │   ├── gold.py
+│       │   └── compare_api.py
 │       └── dashboard/
 ├── monitoring/
 │   ├── prometheus/
 │   └── grafana/
 └── local-data/                 # created at runtime and excluded from Git
     ├── postgres/
+    ├── postgres-v2/            # medallion database
     ├── kafka/
     ├── prometheus/
     └── grafana/
@@ -169,6 +329,7 @@ snapshots before destructive maintenance or instance replacement.
 
 - A 64-bit Ubuntu Lightsail instance
 - 2 GB RAM for the core platform; 4 GB is recommended when monitoring tools run continuously
+- The medallion pipeline adds about 1.2 GB of container memory limits and about 4–5 GB of disk for the full raw history; check both before running it beside the live stack
 - At least 60 GB of SSD storage for the initial deployment and retained Kafka data
 - A Lightsail SSH key
 - A static IPv4 address
@@ -201,6 +362,10 @@ Important settings include:
 | `PRODUCER_POLL_SECONDS` | Live-source polling interval |
 | `RECONCILIATION_LOOKBACK_DAYS` | Overlap used when reconciling source and database timestamps |
 | `API_BASE_URL` | Internal API URL used by the dashboard |
+| `DASHBOARD_API_URL` | Optional override of the dashboard's API (for example `http://api-v2:8000` at cutover). Unset in normal operation |
+| `POSTGRES_V2_HOST`, `POSTGRES_V2_PORT`, `POSTGRES_V2_LOCAL_PORT` | Medallion database address and the host port bound to `127.0.0.1` |
+| `MEDALLION_RAW_TOPIC`, `MEDALLION_CONSUMER_GROUP` | Kafka topic and consumer group for the raw station lines |
+| `SILVER_BATCH_SIZE`, `SILVER_INTERVAL_SECONDS`, `GOLD_INTERVAL_SECONDS` | How much silver processes per batch and how often silver and gold run |
 | Station names and URLs | Weather data sources |
 | `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD` | Grafana administrator credentials |
 
@@ -336,6 +501,10 @@ docker compose exec -T postgres sh -c \
 The database variables are read inside the PostgreSQL container. Store
 important backups somewhere other than the Lightsail instance.
 
+The medallion database is backed up the same way, with `postgres-v2` in place
+of `postgres`. Bronze holds the full raw history, so it is the one to keep;
+silver and gold can be rebuilt from it.
+
 ## Optional monitoring and administration
 
 Start the core platform only:
@@ -361,6 +530,9 @@ Start everything:
 ```bash
 ./start --all
 ```
+
+`--all` covers monitoring and tools only. The medallion pipeline has its own
+flag, `./start --medallion` (see [Medallion pipeline](#medallion-pipeline)).
 
 On a 2 GB instance, wait for the initial backfill and consumer catch-up to
 finish before starting monitoring or Kafka UI.
@@ -1347,6 +1519,20 @@ git log --oneline --decorate -5
 Do not discard server changes automatically. Preserve and review them, then
 restore the server checkout to a clean, intentional deployment state.
 
+#### `./start: Permission denied`
+
+The deployment pulled a commit in which `start` lost its executable
+permission. This happened once when the file was rewritten by a tool that does
+not keep file modes. Check before committing:
+
+```bash
+git diff --cached --summary
+```
+
+A line such as `mode change 100755 => 100644 start` means the permission was
+dropped. Restore it with `chmod +x start` and commit again. `start`, `stop` and
+`status` must stay `100755` (`git ls-files -s start stop status`).
+
 #### Deployment succeeds but the application is unavailable
 
 Treat the Actions result as confirmation that the remote commands exited
@@ -1393,6 +1579,9 @@ pending verification rather than verified.
 - Introduce image scanning, dependency update automation, and secret scanning.
 - Add a rollback procedure or immutable image registry deployment once the
   single-instance workflow grows beyond direct source deployment.
+- Export bronze nightly to S3, so the raw history survives the loss of the
+  instance.
+- Show "Calm" instead of N/A on the dashboard when the wind is calm.
 
 ## License
 
