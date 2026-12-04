@@ -56,8 +56,19 @@ def value_text(metric, value):
     return f"{value:.{config['decimals']}f}{config['short']}"
 
 
-def time_text(timestamp):
-    return timestamp.strftime("%a %-I:%M %p")
+def time_text(timestamp, window=None):
+    """When a high or low happened, with just enough date to be clear.
+
+    24 h and 7 d: weekday ("Fri 3:05 PM"). 30 d: month and day, since a
+    weekday repeats ("Nov 13, 3:05 PM"). 1 y: with the year, since the
+    months of two years overlap ("Dec 10, 2025, 3:05 PM").
+    """
+    clock = timestamp.strftime("%-I:%M %p")
+    if window == "month":
+        return f"{timestamp:%b} {timestamp.day}, {clock}"
+    if window == "year":
+        return f"{timestamp:%b} {timestamp.day}, {timestamp.year}, {clock}"
+    return f"{timestamp:%a} {clock}"
 
 
 # ---------------------------------------------------------
@@ -239,7 +250,7 @@ def stat_box(label, value, sub=None, swatch=None):
     return html.Div([head, body])
 
 
-def build_stats(frame, metric):
+def build_stats(frame, metric, window=None):
     config = METRIC_CONFIG[metric]
     boxes = []
 
@@ -261,7 +272,7 @@ def build_stats(frame, metric):
 
     def where(row):
         place = f"{station_label(row['station'])}, " if several else ""
-        return place + time_text(row["bucket_ts"])
+        return place + time_text(row["bucket_ts"], window)
 
     high = valid.loc[valid[metric].idxmax()]
     if config.get("total"):
@@ -387,7 +398,7 @@ def trend_content(metric, window, station):
 
     return (
         build_figure(frame, metric, window),
-        build_stats(frame, metric),
+        build_stats(frame, metric, window),
         f"{eyebrow} · {detail}",
         table_data(frame, metric, window),
         table_note(metric, window),

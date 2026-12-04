@@ -244,12 +244,12 @@ class LiveBadgeTests(unittest.TestCase):
     def test_fresh_shows_time_and_age(self):
         from weather_platform.dashboard.common import live_badge_text
         when = datetime(2026, 12, 4, 11, 42)
-        self.assertEqual(live_badge_text("fresh", when, 180), "Live · last reading 11:42 AM · 3 min ago")
-        self.assertEqual(live_badge_text("fresh", when, 30), "Live · last reading 11:42 AM · just now")
+        self.assertEqual(live_badge_text("fresh", when, 180), "Live · last reading Dec 4, 11:42 AM · 3 min ago")
+        self.assertEqual(live_badge_text("fresh", when, 30), "Live · last reading Dec 4, 11:42 AM · just now")
 
     def test_delayed_keeps_the_time(self):
         from weather_platform.dashboard.common import live_badge_text
-        self.assertEqual(live_badge_text("delayed", datetime(2026, 12, 4, 9, 5)), "Data delayed · last reading 9:05 AM")
+        self.assertEqual(live_badge_text("delayed", datetime(2026, 12, 4, 9, 5)), "Data delayed · last reading Dec 4, 9:05 AM")
         self.assertEqual(live_badge_text("delayed", None), "Data delayed")
         self.assertEqual(live_badge_text("unreachable", None), "API unreachable")
 
