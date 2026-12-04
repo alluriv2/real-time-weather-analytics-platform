@@ -46,8 +46,10 @@ COMPASS_POINTS = (
 )
 
 COMPASS_NAMES = {
-    "N": "north", "NE": "northeast", "E": "east", "SE": "southeast",
-    "S": "south", "SW": "southwest", "W": "west", "NW": "northwest",
+    "N": "north", "NNE": "north-northeast", "NE": "northeast", "ENE": "east-northeast",
+    "E": "east", "ESE": "east-southeast", "SE": "southeast", "SSE": "south-southeast",
+    "S": "south", "SSW": "south-southwest", "SW": "southwest", "WSW": "west-southwest",
+    "W": "west", "WNW": "west-northwest", "NW": "northwest", "NNW": "north-northwest",
 }
 
 # Upper bound (mph, exclusive) → Beaufort-style description.
@@ -207,11 +209,9 @@ def compass_point(degrees: float | None) -> str | None:
 
 
 def compass_name(degrees: float | None) -> str | None:
-    """Plain-English name for the nearest of the 8 main points."""
-    if degrees is None:
-        return None
-    index = int(((degrees % 360) + 22.5) // 45) % 8
-    return COMPASS_NAMES[("N", "NE", "E", "SE", "S", "SW", "W", "NW")[index]]
+    """Plain-English name for the same 16-point direction, e.g. 'east-southeast'."""
+    point = compass_point(degrees)
+    return COMPASS_NAMES[point] if point else None
 
 
 def rain_tilt_degrees(
