@@ -1,29 +1,30 @@
 import httpx
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 from dash import (
     Input,
     Output,
     State,
     callback,
-    ctx,
     dcc,
     html,
+    no_update,
     register_page,
 )
 
-from weather_platform.config import API_BASE_URL
+from weather_platform.dashboard.common import (
+    STATION_COLORS,
+    STATION_LABELS,
+    fetch_history,
+    icon,
+    station_label,
+)
 
-
-# ---------------------------------------------------------
-# Page registration
-# ---------------------------------------------------------
 
 register_page(
     __name__,
     path_template="/trends/<metric>",
-    title="Weather Trends",
+    title="Weather Analytics · Trends",
 )
 
 
@@ -31,670 +32,446 @@ register_page(
 # Configuration
 # ---------------------------------------------------------
 
-
-
 METRIC_CONFIG = {
-    "temperature": {
-        "label": "Temperature",
-        "unit": "°F",
-        "decimals": 1,
-    },
-    "wind_speed": {
-        "label": "Wind Speed",
-        "unit": "mph",
-        "decimals": 1,
-    },
-    "rainfall": {
-        "label": "Rainfall",
-        "unit": "in",
-        "decimals": 3,
-    },
-    "humidity": {
-        "label": "Humidity",
-        "unit": "%",
-        "decimals": 1,
-    },
-    "pressure": {
-        "label": "Pressure",
-        "unit": "hPa",
-        "decimals": 1,
-    },
-    "lux": {
-        "label": "Lux",
-        "unit": "lx",
-        "decimals": 0,
-    },
+    "temperature": {"label": "Temperature", "chip": "Temperature", "unit": "°F", "short": "°", "decimals": 1},
+    "wind_speed": {"label": "Wind speed", "chip": "Wind", "unit": "mph", "short": " mph", "decimals": 1, "zero": True},
+    "humidity": {"label": "Humidity", "chip": "Humidity", "unit": "%", "short": "%", "decimals": 1, "zero": True},
+    "pressure": {"label": "Pressure", "chip": "Pressure", "unit": "hPa", "short": " hPa", "decimals": 1},
+    "rainfall": {"label": "Rainfall", "chip": "Rainfall", "unit": "in", "short": " in", "decimals": 2, "zero": True, "total": True},
+    "lux": {"label": "Light", "chip": "Light", "unit": "lx", "short": " lx", "decimals": 0, "zero": True},
 }
-
 
 WINDOW_CONFIG = {
-    "day": {
-        "label": "24 Hours",
-    },
-    "week": {
-        "label": "1 Week",
-    },
-    "month": {
-        "label": "1 Month",
-    },
-    "year": {
-        "label": "1 Year",
-    },
+    "day": {"button": "24 h", "label": "last 24 hours", "table_every": "3h", "table_label": "%a %-I %p", "detail": "one-minute averages"},
+    "week": {"button": "7 d", "label": "last 7 days", "table_every": "D", "table_label": "%a, %b %-d", "detail": "five-minute averages"},
+    "month": {"button": "30 d", "label": "last 30 days", "table_every": "D", "table_label": "%a, %b %-d", "detail": "fifteen-minute averages"},
+    "year": {"button": "1 y", "label": "last 12 months", "table_every": "MS", "table_label": "%b %Y", "detail": "hourly averages"},
 }
 
-
-STATIONS = [
-    ("All Stations", "all"),
-    ("Waverly", "wx_waverly"),
-    ("East Street", "wx_east_st"),
+STATION_OPTIONS = [{"label": "All stations", "value": "all"}] + [
+    {"label": label, "value": value} for value, label in STATION_LABELS.items()
 ]
 
 
-STATION_LABELS = {
-    "all": "All Stations",
-    "wx_waverly": "Waverly",
-    "wx_east_st": "East Street",
-}
+def value_text(metric, value):
+    config = METRIC_CONFIG[metric]
+    if value is None or pd.isna(value):
+        return "—"
+    return f"{value:,.{config['decimals']}f}{config['short']}"
+
+
+def time_text(timestamp):
+    return timestamp.strftime("%a %-I:%M %p")
 
 
 # ---------------------------------------------------------
-# Styles
+# Layout
 # ---------------------------------------------------------
 
-BASE_BUTTON_STYLE = {
-    "padding": "10px 22px",
-    "fontSize": "15px",
-    "fontWeight": "600",
-    "borderRadius": "8px",
-    "border": "1px solid #D1D5DB",
-    "backgroundColor": "#F8F9FA",
-    "color": "#222222",
-    "cursor": "pointer",
-    "fontFamily": "Arial",
-}
-
-
-ACTIVE_BUTTON_STYLE = {
-    **BASE_BUTTON_STYLE,
-    "backgroundColor": "#111827",
-    "border": "1px solid #111827",
-    "color": "#FFFFFF",
-}
-
-
-PAGE_STYLE = {
-    "width": "95%",
-    "maxWidth": "1400px",
-    "margin": "0 auto",
-    "fontFamily": "Arial",
-    "paddingBottom": "50px",
-}
-
-
-GRAPH_CONTAINER_STYLE = {
-    "backgroundColor": "#FFFFFF",
-    "borderRadius": "12px",
-    "boxShadow": "0 2px 8px rgba(0, 0, 0, 0.08)",
-    "padding": "15px",
-    "marginTop": "25px",
-}
-
-
-# ---------------------------------------------------------
-# Empty/error chart helper
-# ---------------------------------------------------------
-
-def create_empty_figure(message):
-    figure = go.Figure()
-
-    figure.add_annotation(
-        text=message,
-        x=0.5,
-        y=0.5,
-        xref="paper",
-        yref="paper",
-        showarrow=False,
-        font={
-            "size": 17,
-            "color": "#6B7280",
-        },
+def not_found(metric):
+    message = (
+        "Wind direction isn't charted: the API keeps no direction history."
+        if metric == "wind_direction"
+        else "That weather metric isn't supported."
+    )
+    return html.Div(
+        [
+            html.H1("Nothing to chart here"),
+            html.P(message),
+            dcc.Link("← Back to current conditions", href="/"),
+        ],
+        className="empty",
     )
 
-    figure.update_layout(
-        xaxis={
-            "visible": False,
-        },
-        yaxis={
-            "visible": False,
-        },
-        plot_bgcolor="#FFFFFF",
-        paper_bgcolor="#FFFFFF",
-        margin={
-            "l": 30,
-            "r": 30,
-            "t": 40,
-            "b": 30,
-        },
-    )
-
-    return figure
-
-
-# ---------------------------------------------------------
-# API data retrieval
-# ---------------------------------------------------------
-
-def fetch_history_data(
-    station: str,
-    metric: str,
-    window: str,
-) -> pd.DataFrame:
-    parameters = {
-        "window": window,
-        "metric": metric,
-    }
-
-    # Omitting station causes FastAPI to return all stations.
-    if station != "all":
-        parameters["station"] = station
-
-    response = httpx.get(
-        f"{API_BASE_URL}/history",
-        params=parameters,
-        timeout=20.0,
-    )
-
-    response.raise_for_status()
-
-    records = response.json()
-
-    if not records:
-        return pd.DataFrame()
-
-    dataframe = pd.DataFrame(records)
-
-    required_columns = {
-        "bucket_ts",
-        "station",
-        metric,
-    }
-
-    missing_columns = required_columns - set(dataframe.columns)
-
-    if missing_columns:
-        raise ValueError(
-            "API response is missing columns: "
-            + ", ".join(sorted(missing_columns))
-        )
-
-    dataframe["bucket_ts"] = pd.to_datetime(
-        dataframe["bucket_ts"],
-        errors="coerce",
-    )
-
-    dataframe[metric] = pd.to_numeric(
-        dataframe[metric],
-        errors="coerce",
-    )
-
-    dataframe = (
-        dataframe
-        .dropna(
-            subset=[
-                "bucket_ts",
-                metric,
-            ]
-        )
-        .sort_values(
-            [
-                "station",
-                "bucket_ts",
-            ]
-        )
-    )
-
-    dataframe["station_label"] = dataframe["station"].map(
-        STATION_LABELS
-    ).fillna(dataframe["station"])
-
-    # The aggregate table stores pressure in Pa.
-    # Convert it to hPa for display.
-    if metric == "pressure":
-        dataframe[metric] = dataframe[metric] / 100
-
-    return dataframe
-
-
-# ---------------------------------------------------------
-# Page layout
-# ---------------------------------------------------------
 
 def layout(metric=None, **kwargs):
     if metric not in METRIC_CONFIG:
-        return html.Div(
-            [
-                html.H2(
-                    "Metric not found",
-                    style={
-                        "textAlign": "center",
-                        "marginTop": "80px",
-                    },
-                ),
+        return not_found(metric)
 
-                html.P(
-                    "The requested weather metric is not supported.",
-                    style={
-                        "textAlign": "center",
-                        "color": "#6B7280",
-                    },
-                ),
-
-                html.Div(
-                    dcc.Link(
-                        "← Return to Current Conditions",
-                        href="/",
-                        style={
-                            "textDecoration": "none",
-                            "fontWeight": "600",
-                            "color": "#374151",
-                        },
-                    ),
-                    style={
-                        "textAlign": "center",
-                        "marginTop": "25px",
-                    },
-                ),
-            ],
-            style=PAGE_STYLE,
-        )
-
-    metric_config = METRIC_CONFIG[metric]
+    config = METRIC_CONFIG[metric]
 
     return html.Div(
         [
-            dcc.Store(
-                id="trend-selected-metric",
-                data=metric,
+            dcc.Store(id="trend-metric", data=metric),
+            dcc.Store(id="table-open", data=True, storage_type="session"),
+            dcc.Download(id="trend-download"),
+
+            html.Section(
+                [
+                    html.Div(
+                        [
+                            html.Div(id="trend-eyebrow", className="eyebrow"),
+                            html.H1(config["label"], className="title"),
+                        ]
+                    ),
+                    html.Div(
+                        [
+                            dcc.RadioItems(
+                                id="trend-station",
+                                options=STATION_OPTIONS,
+                                value="all",
+                                className="seg glass",
+                                persistence=True,
+                                persistence_type="session",
+                            ),
+                            dcc.RadioItems(
+                                id="trend-window",
+                                options=[
+                                    {"label": window["button"], "value": key}
+                                    for key, window in WINDOW_CONFIG.items()
+                                ],
+                                value="day",
+                                className="seg glass",
+                                persistence=True,
+                                persistence_type="session",
+                            ),
+                        ],
+                        className="controls",
+                    ),
+                ],
+                className="trend-head",
             ),
 
-            dcc.Store(
-                id="trend-selected-window",
-                data="day",
-            ),
-
-            # -------------------------------------------------
-            # Navigation
-            # -------------------------------------------------
-
-            html.Div(
+            html.Nav(
                 [
                     dcc.Link(
-                        "← Current Conditions",
-                        href="/",
-                        style={
-                            "textDecoration": "none",
-                            "fontWeight": "600",
-                            "color": "#374151",
-                        },
-                    ),
+                        other["chip"],
+                        href=f"/trends/{key}",
+                        className="chip active" if key == metric else "chip",
+                    )
+                    for key, other in METRIC_CONFIG.items()
                 ],
-                style={
-                    "marginTop": "25px",
-                    "marginBottom": "15px",
-                },
+                className="chips",
+                **{"aria-label": "Metric"},
             ),
 
-            # -------------------------------------------------
-            # Heading
-            # -------------------------------------------------
-
-            html.H1(
-                f"{metric_config['label']} Trends",
-                style={
-                    "textAlign": "center",
-                    "fontSize": "42px",
-                    "marginBottom": "8px",
-                },
-            ),
-
-            html.P(
-                (
-                    f"Explore historical "
-                    f"{metric_config['label'].lower()} observations "
-                    "across multiple time windows."
-                ),
-                style={
-                    "textAlign": "center",
-                    "fontSize": "17px",
-                    "color": "#6B7280",
-                    "marginBottom": "35px",
-                },
-            ),
-
-            # -------------------------------------------------
-            # Station selector
-            # -------------------------------------------------
-
-            html.Div(
+            html.Section(
                 [
-                    html.Label(
-                        "Station",
-                        style={
-                            "fontSize": "16px",
-                            "fontWeight": "600",
-                            "display": "block",
-                            "marginBottom": "8px",
-                        },
-                    ),
-
-                    dcc.Dropdown(
-                        id="trend-station-dropdown",
-                        options=[
-                            {
-                                "label": label,
-                                "value": value,
-                            }
-                            for label, value in STATIONS
-                        ],
-                        value="all",
-                        clearable=False,
-                        searchable=False,
-                    ),
-                ],
-                style={
-                    "width": "320px",
-                    "margin": "0 auto",
-                },
-            ),
-
-            # -------------------------------------------------
-            # Chart
-            # -------------------------------------------------
-
-            html.Div(
-                [
+                    html.Div(id="trend-stats", className="stats"),
                     dcc.Loading(
-                        type="circle",
-                        children=dcc.Graph(
-                            id="weather-trend-chart",
+                        dcc.Graph(
+                            id="trend-chart",
                             config={
                                 "displaylogo": False,
-                                "scrollZoom": True,
-                                "modeBarButtonsToRemove": [
-                                    "lasso2d",
-                                    "select2d",
-                                ],
+                                "scrollZoom": False,
+                                "modeBarButtonsToRemove": ["lasso2d", "select2d", "autoScale2d"],
                             },
-                            style={
-                                "height": "520px",
-                            },
+                            style={"height": "560px", "marginTop": "8px"},
                         ),
+                        type="dot",
+                        color="rgba(255,255,255,0.8)",
+                        delay_show=400,
+                    ),
+                    html.Div(
+                        html.Button(
+                            [icon("table"), html.Span(id="table-toggle-label")],
+                            id="table-toggle",
+                            className="btn-ghost",
+                            n_clicks=0,
+                        ),
+                        className="table-bar",
+                    ),
+                    html.Div(
+                        [
+                            html.Div(id="trend-table", className="table-wrap"),
+                            html.Div(
+                                [
+                                    html.Span(id="trend-table-note"),
+                                    html.Button("Download CSV ↓", id="trend-csv", className="btn-link", n_clicks=0),
+                                ],
+                                className="table-foot",
+                            ),
+                        ],
+                        id="trend-table-panel",
                     ),
                 ],
-                style=GRAPH_CONTAINER_STYLE,
+                className="chart-card glass",
             ),
-
-            # -------------------------------------------------
-            # Window buttons
-            # -------------------------------------------------
-
-            html.Div(
-                [
-                    html.Button(
-                        "24 Hours",
-                        id="trend-window-day",
-                        n_clicks=0,
-                        style=ACTIVE_BUTTON_STYLE,
-                    ),
-
-                    html.Button(
-                        "1 Week",
-                        id="trend-window-week",
-                        n_clicks=0,
-                        style=BASE_BUTTON_STYLE,
-                    ),
-
-                    html.Button(
-                        "1 Month",
-                        id="trend-window-month",
-                        n_clicks=0,
-                        style=BASE_BUTTON_STYLE,
-                    ),
-
-                    html.Button(
-                        "1 Year",
-                        id="trend-window-year",
-                        n_clicks=0,
-                        style=BASE_BUTTON_STYLE,
-                    ),
-                ],
-                style={
-                    "display": "flex",
-                    "justifyContent": "center",
-                    "gap": "15px",
-                    "marginTop": "25px",
-                    "flexWrap": "wrap",
-                },
-            ),
-        ],
-        style=PAGE_STYLE,
+        ]
     )
 
 
 # ---------------------------------------------------------
-# Window selection callback
+# Figure, stats and table builders
+# ---------------------------------------------------------
+
+def empty_figure(message):
+    figure = go.Figure()
+    figure.add_annotation(
+        text=message, x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False,
+        font={"size": 16, "color": "rgba(226,232,255,0.75)", "family": "Inter"},
+    )
+    figure.update_layout(
+        xaxis={"visible": False}, yaxis={"visible": False},
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin={"l": 10, "r": 10, "t": 10, "b": 10},
+    )
+    return figure
+
+
+def build_figure(frame, metric):
+    config = METRIC_CONFIG[metric]
+    figure = go.Figure()
+
+    for station, rows in frame.groupby("station", sort=False):
+        color = STATION_COLORS.get(station, "#A5B4FC")
+        name = station_label(station)
+        hover = f"{name}: <b>%{{y:,.{config['decimals']}f}} {config['unit']}</b><extra></extra>"
+
+        if metric == "rainfall":
+            figure.add_trace(go.Bar(
+                x=rows["bucket_ts"], y=rows[metric], name=name,
+                marker={"color": color, "line": {"width": 0}}, opacity=0.9,
+                hovertemplate=hover,
+            ))
+        else:
+            figure.add_trace(go.Scatter(
+                x=rows["bucket_ts"], y=rows[metric], name=name, mode="lines",
+                line={"color": color, "width": 2.5, "shape": "spline", "smoothing": 0.4},
+                hovertemplate=hover,
+            ))
+
+    # A soft fill under the line when one station is shown.
+    if len(figure.data) == 1 and metric != "rainfall":
+        figure.data[0].update(
+            fill="tozeroy",
+            fillgradient={
+                "type": "vertical",
+                "colorscale": [[0, "rgba(255,255,255,0)"], [1, "rgba(255,255,255,0.16)"]],
+            },
+        )
+        if not config.get("zero"):
+            low, high = frame[metric].min(), frame[metric].max()
+            pad = max((high - low) * 0.1, 0.5)
+            figure.update_yaxes(range=[low - pad, high + pad])
+
+    axis_font = {"family": "Inter", "size": 13, "color": "rgba(226,232,255,0.72)"}
+    figure.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=axis_font,
+        margin={"l": 56, "r": 16, "t": 16, "b": 40},
+        hovermode="x unified",
+        hoverlabel={
+            "bgcolor": "rgba(255,255,255,0.96)",
+            "bordercolor": "rgba(0,0,0,0)",
+            "font": {"family": "Inter", "size": 13, "color": "#0B1430"},
+        },
+        showlegend=False,
+        barmode="group",
+        bargap=0.15,
+        dragmode="zoom",
+    )
+    figure.update_xaxes(
+        showgrid=False, zeroline=False, showline=True,
+        linecolor="rgba(255,255,255,0.22)", ticks="", tickfont=axis_font,
+        showspikes=True, spikemode="across", spikethickness=1,
+        spikecolor="rgba(255,255,255,0.35)", spikedash="solid",
+    )
+    figure.update_yaxes(
+        gridcolor="rgba(255,255,255,0.09)", zeroline=False, tickfont=axis_font,
+        ticksuffix=config["short"] if metric in ("temperature", "humidity") else "",
+        rangemode="tozero" if config.get("zero") else "normal",
+    )
+    return figure
+
+
+def stat_box(label, value, sub=None, swatch=None):
+    head = html.Div(label, className="stat-label")
+    body = html.Div([value, html.Span(f" {sub}", className="stat-sub") if sub else None], className="stat-value")
+    if swatch:
+        return html.Div([html.Span(className="swatch", style={"background": swatch}), html.Div([head, body])], className="stat-row")
+    return html.Div([head, body])
+
+
+def build_stats(frame, metric):
+    config = METRIC_CONFIG[metric]
+    boxes = []
+
+    for station, rows in frame.groupby("station", sort=False):
+        rows = rows.dropna(subset=[metric])
+        if rows.empty:
+            continue
+        if config.get("total"):
+            value, label = rows[metric].sum(), f"{station_label(station)} · total"
+        else:
+            value, label = rows[metric].iloc[-1], station_label(station)
+        boxes.append(stat_box(label, value_text(metric, value), swatch=STATION_COLORS.get(station)))
+
+    valid = frame.dropna(subset=[metric])
+    if valid.empty:
+        return boxes
+
+    several = valid["station"].nunique() > 1
+
+    def where(row):
+        place = f"{station_label(row['station'])}, " if several else ""
+        return place + time_text(row["bucket_ts"])
+
+    high = valid.loc[valid[metric].idxmax()]
+    if config.get("total"):
+        # Single readings are tiny; show one more decimal than the totals.
+        boxes.append(stat_box("Wettest reading", f"{high[metric]:.3f}{config['short']}", where(high)))
+    else:
+        boxes.append(stat_box("High", value_text(metric, high[metric]), where(high)))
+
+    if not config.get("total"):
+        low = valid.loc[valid[metric].idxmin()]
+        boxes.append(stat_box("Low", value_text(metric, low[metric]), where(low)))
+
+    return boxes
+
+
+def table_frame(frame, metric, window):
+    """Readings grouped into table rows, one column per station, newest first."""
+    config = METRIC_CONFIG[metric]
+    every = WINDOW_CONFIG[window]["table_every"]
+
+    table = (
+        frame.dropna(subset=[metric])
+        .assign(period=lambda f: f["bucket_ts"].dt.to_period("M").dt.start_time if every == "MS" else f["bucket_ts"].dt.floor(every))
+        .pivot_table(index="period", columns="station", values=metric, aggfunc="sum" if config.get("total") else "mean")
+        .sort_index(ascending=False)
+    )
+    return table
+
+
+def build_table(frame, metric, window):
+    table = table_frame(frame, metric, window)
+    if table.empty:
+        return html.P("No readings for this selection.", className="note")
+
+    stations = [s for s in STATION_LABELS if s in table.columns] + [s for s in table.columns if s not in STATION_LABELS]
+    compare = len(stations) == 2
+    time_format = WINDOW_CONFIG[window]["table_label"]
+
+    header = [html.Th("Time")] + [
+        html.Th([html.Span(className="swatch", style={"background": STATION_COLORS.get(s, "#A5B4FC"), "display": "inline-block", "verticalAlign": "middle", "marginRight": "8px", "width": "14px"}), station_label(s)])
+        for s in stations
+    ]
+    if compare:
+        header.append(html.Th("Difference"))
+
+    rows = []
+    for period, values in table.iterrows():
+        cells = [html.Td(period.strftime(time_format))]
+        cells += [html.Td(value_text(metric, values.get(s))) for s in stations]
+        if compare:
+            a, b = values.get(stations[0]), values.get(stations[1])
+            if pd.notna(a) and pd.notna(b):
+                diff = b - a
+                sign = "+" if diff >= 0 else "−"
+                cells.append(html.Td(f"{sign}{value_text(metric, abs(diff))} {station_label(stations[1])}", className="muted"))
+            else:
+                cells.append(html.Td("—", className="muted"))
+        rows.append(html.Tr(cells))
+
+    return html.Table([html.Thead(html.Tr(header)), html.Tbody(rows)], className="data-table")
+
+
+def load(metric, window, station):
+    frame = fetch_history(window, station=station, metric=metric)
+    if not frame.empty and metric in frame.columns:
+        frame = frame.dropna(subset=[metric])
+    return frame
+
+
+# ---------------------------------------------------------
+# Callbacks
 # ---------------------------------------------------------
 
 @callback(
-    Output("trend-selected-window", "data"),
-    Output("trend-window-day", "style"),
-    Output("trend-window-week", "style"),
-    Output("trend-window-month", "style"),
-    Output("trend-window-year", "style"),
-    Input("trend-window-day", "n_clicks"),
-    Input("trend-window-week", "n_clicks"),
-    Input("trend-window-month", "n_clicks"),
-    Input("trend-window-year", "n_clicks"),
-    State("trend-selected-window", "data"),
+    Output("trend-chart", "figure"),
+    Output("trend-stats", "children"),
+    Output("trend-eyebrow", "children"),
+    Output("trend-table", "children"),
+    Output("trend-table-note", "children"),
+    Input("trend-station", "value"),
+    Input("trend-window", "value"),
+    Input("trend-metric", "data"),
 )
-def select_window(
-    day_clicks,
-    week_clicks,
-    month_clicks,
-    year_clicks,
-    current_window,
-):
-    triggered_button = ctx.triggered_id
+def update_trend(station, window, metric):
+    if metric not in METRIC_CONFIG or window not in WINDOW_CONFIG:
+        return empty_figure("Unsupported selection."), [], "", None, ""
 
-    button_to_window = {
-        "trend-window-day": "day",
-        "trend-window-week": "week",
-        "trend-window-month": "month",
-        "trend-window-year": "year",
-    }
-
-    selected_window = button_to_window.get(
-        triggered_button,
-        current_window or "day",
-    )
-
-    styles = {
-        window: (
-            ACTIVE_BUTTON_STYLE
-            if selected_window == window
-            else BASE_BUTTON_STYLE
-        )
-        for window in WINDOW_CONFIG
-    }
-
-    return (
-        selected_window,
-        styles["day"],
-        styles["week"],
-        styles["month"],
-        styles["year"],
-    )
-
-
-# ---------------------------------------------------------
-# Chart callback
-# ---------------------------------------------------------
-
-@callback(
-    Output("weather-trend-chart", "figure"),
-    Input("trend-station-dropdown", "value"),
-    Input("trend-selected-metric", "data"),
-    Input("trend-selected-window", "data"),
-)
-def update_trend_chart(
-    station,
-    metric,
-    window,
-):
-    if metric not in METRIC_CONFIG:
-        return create_empty_figure(
-            "Unsupported weather metric."
-        )
-
-    if window not in WINDOW_CONFIG:
-        return create_empty_figure(
-            "Unsupported time window."
-        )
-
-    metric_config = METRIC_CONFIG[metric]
     window_config = WINDOW_CONFIG[window]
+    who = "Both stations" if station == "all" else station_label(station)
+    eyebrow = f"{who} · {window_config['label']}"
+    note = {
+        "day": "Every 3 hours shown · per-minute values in the download",
+        "week": "Daily figures shown · 5-minute values in the download",
+        "month": "Daily figures shown · 15-minute values in the download",
+        "year": "Monthly figures shown · hourly values in the download",
+    }[window]
+    if METRIC_CONFIG[metric].get("total"):
+        note = note.replace("figures", "totals")
 
     try:
-        dataframe = fetch_history_data(
-            station=station,
-            metric=metric,
-            window=window,
-        )
-
-    except httpx.HTTPStatusError as exc:
-        detail = ""
-
-        try:
-            detail = exc.response.json().get(
-                "detail",
-                "",
-            )
-        except ValueError:
-            pass
-
-        print(
-            "Historical API request failed: "
-            f"{exc}. {detail}"
-        )
-
-        return create_empty_figure(
-            "Unable to retrieve historical weather data."
-        )
-
+        frame = load(metric, window, station)
     except (httpx.HTTPError, ValueError) as exc:
-        print(
-            f"Unable to retrieve historical weather data: {exc}"
-        )
+        print(f"Unable to retrieve historical weather data: {exc}")
+        return empty_figure("Couldn't reach the weather API. Try again in a minute."), [], eyebrow, None, ""
 
-        return create_empty_figure(
-            "Unable to retrieve historical weather data."
-        )
+    if frame.empty:
+        return empty_figure("No readings for this selection yet."), [], eyebrow, None, ""
 
-    if dataframe.empty:
-        return create_empty_figure(
-            "No historical data is available for this selection."
-        )
-
-    station_label = STATION_LABELS.get(
-        station,
-        station,
+    return (
+        build_figure(frame, metric),
+        build_stats(frame, metric),
+        f"{eyebrow} · {window_config['detail']}",
+        build_table(frame, metric, window),
+        note,
     )
 
-    chart_arguments = {
-        "data_frame": dataframe,
-        "x": "bucket_ts",
-        "y": metric,
-        "title": (
-            f"{metric_config['label']} — "
-            f"{station_label} — "
-            f"{window_config['label']}"
-        ),
-        "labels": {
-            "bucket_ts": "Time",
-            metric: (
-                f"{metric_config['label']} "
-                f"({metric_config['unit']})"
-            ),
-            "station_label": "Station",
-        },
-    }
 
-    # Show one line per station when All Stations is selected.
-    if station == "all":
-        chart_arguments["color"] = "station_label"
+@callback(
+    Output("table-open", "data"),
+    Input("table-toggle", "n_clicks"),
+    State("table-open", "data"),
+    prevent_initial_call=True,
+)
+def toggle_table(_, is_open):
+    return not is_open
 
-    figure = px.line(
-        **chart_arguments,
+
+@callback(
+    Output("trend-table-panel", "style"),
+    Output("table-toggle-label", "children"),
+    Output("table-toggle", "aria-expanded"),
+    Input("table-open", "data"),
+)
+def show_table(is_open):
+    is_open = is_open is not False
+    return (
+        {} if is_open else {"display": "none"},
+        "Hide data table" if is_open else "Show data table",
+        "true" if is_open else "false",
     )
 
-    decimals = metric_config["decimals"]
 
-    figure.update_traces(
-        line={
-            "width": 2.5,
-        },
-        hovertemplate=(
-            "<b>%{x}</b><br>"
-            + metric_config["label"]
-            + f": %{{y:,.{decimals}f}} "
-            + metric_config["unit"]
-            + "<extra></extra>"
-        ),
+@callback(
+    Output("trend-download", "data"),
+    Input("trend-csv", "n_clicks"),
+    State("trend-station", "value"),
+    State("trend-window", "value"),
+    State("trend-metric", "data"),
+    prevent_initial_call=True,
+)
+def download_csv(_, station, window, metric):
+    try:
+        frame = load(metric, window, station)
+    except (httpx.HTTPError, ValueError):
+        return no_update
+    if frame.empty:
+        return no_update
+
+    unit = METRIC_CONFIG[metric]["unit"]
+    wide = (
+        frame.assign(station=frame["station"].map(station_label))
+        .pivot_table(index="bucket_ts", columns="station", values=metric)
+        .rename(columns=lambda name: f"{name} ({unit})")
+        .reset_index()
+        .rename(columns={"bucket_ts": "time"})
     )
-
-    figure.update_layout(
-        hovermode="x unified",
-        plot_bgcolor="#FFFFFF",
-        paper_bgcolor="#FFFFFF",
-        margin={
-            "l": 65,
-            "r": 30,
-            "t": 70,
-            "b": 55,
-        },
-        title={
-            "x": 0.5,
-            "xanchor": "center",
-        },
-        font={
-            "family": "Arial",
-        },
-        legend={
-            "title": {
-                "text": "Station",
-            },
-        },
-    )
-
-    figure.update_xaxes(
-        rangeslider_visible=False,
-        showgrid=True,
-        gridcolor="#E5E7EB",
-    )
-
-    figure.update_yaxes(
-        showgrid=True,
-        gridcolor="#E5E7EB",
-        rangemode=(
-            "tozero"
-            if metric in {
-                "wind_speed",
-                "rainfall",
-                "humidity",
-                "lux",
-            }
-            else "normal"
-        ),
-    )
-
-    return figure
+    filename = f"{metric}_{window}_{station}.csv"
+    return dcc.send_data_frame(wide.to_csv, filename, index=False)
