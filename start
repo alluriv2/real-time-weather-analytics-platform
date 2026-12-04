@@ -6,20 +6,18 @@ cd "$ROOT_DIR"
 
 ENABLE_MONITORING=false
 ENABLE_TOOLS=false
-ENABLE_MEDALLION=false
 
 for argument in "$@"; do
     case "$argument" in
         --monitoring) ENABLE_MONITORING=true ;;
         --tools) ENABLE_TOOLS=true ;;
-        --medallion) ENABLE_MEDALLION=true ;;
         --all)
             ENABLE_MONITORING=true
             ENABLE_TOOLS=true
             ;;
         *)
             echo "Unknown argument: $argument"
-            echo "Usage: ./start [--monitoring] [--tools] [--medallion] [--all]"
+            echo "Usage: ./start [--monitoring] [--tools] [--all]"
             exit 2
             ;;
     esac
@@ -42,45 +40,31 @@ if grep -q "replace-with-" .env; then
     exit 1
 fi
 
-mkdir -p local-data/{postgres,kafka,prometheus,grafana}
-[[ "$ENABLE_MEDALLION" == true ]] && mkdir -p local-data/postgres-v2
+mkdir -p local-data/{postgres-v2,kafka,prometheus,grafana}
 # These containers run as non-root image users. The server is single-tenant,
 # and these runtime directories remain excluded from Git.
 chmod 0777 local-data/kafka local-data/prometheus local-data/grafana
 
 echo "==> Building the application image from the current source"
-docker compose build api
+docker compose build api-v2
 
 echo "==> Starting PostgreSQL and Kafka"
-docker compose up -d --wait postgres kafka
+docker compose up -d --wait postgres-v2 kafka
 
-echo "==> Starting the consumer before publishing backfill events"
-docker compose up -d consumer
+echo "==> Creating the medallion schemas (no-op when they exist)"
+docker compose --profile setup run --rm medallion-init
 
-echo "==> Reconciling source history through Kafka"
-docker compose --profile bootstrap run --rm backfill
+echo "==> Starting the bronze consumer before the raw producer"
+docker compose up -d consumer-v2
 
-echo "==> Starting the application services"
-docker compose up -d --wait producer consumer aggregator api dashboard
+echo "==> Starting the pipeline, the API and the dashboard"
+docker compose up -d --wait producer-v2 silver-v2 gold-v2 api-v2 dashboard
+echo "    (Full history from scratch: docker compose --profile medallion-backfill run --rm backfill-v2)"
 
 if [[ "$ENABLE_MONITORING" == true ]]; then
     echo "==> Starting Prometheus and Grafana"
     docker compose --profile monitoring up -d \
         postgres-exporter kafka-exporter cadvisor prometheus grafana
-fi
-if [[ "$ENABLE_MEDALLION" == true ]]; then
-    echo "==> Starting the medallion database and creating its schemas"
-    docker compose --profile medallion up -d --wait postgres-v2
-    docker compose --profile medallion run --rm medallion-init
-    echo "==> Starting the bronze consumer and the raw producer"
-    docker compose --profile medallion up -d consumer-v2 producer-v2
-    echo "==> Starting the silver transform"
-    docker compose --profile medallion up -d silver-v2
-    echo "==> Starting the gold refresh"
-    docker compose --profile medallion up -d gold-v2
-    echo "==> Starting the medallion API"
-    docker compose --profile medallion up -d api-v2
-    echo "    (Full history, once: docker compose --profile medallion-backfill run --rm backfill-v2)"
 fi
 if [[ "$ENABLE_TOOLS" == true ]]; then
     echo "==> Starting Kafka UI"
@@ -96,8 +80,6 @@ echo "Weather dashboard: http://localhost:${DASHBOARD_PUBLIC_PORT:-8050}"
 [[ "$ENABLE_TOOLS" == true ]] && {
     echo "Kafka UI (SSH tunnel):   http://localhost:${KAFKA_UI_PORT:-18080}"
 }
-[[ "$ENABLE_MEDALLION" == true ]] && {
-    echo "Medallion DB (local psql): localhost:${POSTGRES_V2_LOCAL_PORT:-55432}"
-}
+echo "Medallion DB (local psql): localhost:${POSTGRES_V2_LOCAL_PORT:-55432}"
 echo
 docker compose ps

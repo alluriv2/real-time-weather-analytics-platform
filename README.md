@@ -20,13 +20,13 @@
 
 | | |
 |---|---|
-| **What it does** | Collects historical and live weather-station telemetry, stores it in PostgreSQL, builds day, week, month and year aggregates, and serves current conditions and historical trends through FastAPI and a Plotly Dash dashboard |
-| **Architecture** | Nine core services on one AWS Lightsail instance with Docker Compose: backfill, producer, Kafka, consumer, PostgreSQL, aggregator, API, dashboard and Nginx. Prometheus, Grafana and Kafka UI are optional |
-| **Data flow** | Backfill and live producer → Kafka → consumer → PostgreSQL → aggregator and API → dashboard. Historical and live data take the same path, so they share one set of validation and storage rules |
-| **Delivery guarantees** | At-least-once delivery with idempotent writes. The consumer reads a batch, commits one PostgreSQL transaction, then commits the Kafka offsets, so a failed batch replays and a duplicate batch changes nothing. Batches are 1,000 records |
-| **Recovery** | On startup the platform compares source, producer, consumer and database timestamps and republishes only the window that is missing. Ingestion progress is stored in PostgreSQL |
-| **Data freshness** | A consumer watchdog restarts a consumer that loses its Kafka group, and `/health/data` returns 503 when the newest write is stale, so an external uptime monitor can catch a silent data stall |
-| **Medallion pipeline** | A second pipeline beside the live one, in its own database: **bronze** keeps every station line exactly as received, **silver** parses, flags and deduplicates it, **gold** builds the dashboard tables. Built, validated against the live pipeline and rehearsed locally; server rollout in progress (see [Medallion pipeline](#medallion-pipeline)) |
+| **What it does** | Collects historical and live weather-station telemetry, keeps every raw station line, cleans it into one reading per minute, builds day, week, month and year aggregates, and serves current conditions and historical trends through FastAPI and a Plotly Dash dashboard |
+| **Architecture** | A medallion pipeline on one AWS Lightsail instance with Docker Compose: raw producer, Kafka, bronze consumer, silver and gold transforms, PostgreSQL, API, dashboard and Nginx. Prometheus, Grafana and Kafka UI are optional |
+| **Data flow** | Station log files → raw producer → Kafka → bronze (exact lines) → silver (parsed, flagged, deduplicated) → gold (dashboard tables) → API → dashboard. Historical and live lines take the same path (see [Medallion pipeline](#medallion-pipeline)) |
+| **Delivery guarantees** | At-least-once delivery with idempotent writes. The bronze consumer commits its PostgreSQL transaction before the Kafka offsets, and bronze is unique per station, file and line, so a replayed message changes nothing |
+| **Recovery** | The producer stores how far it has read each station's files, and silver stores how far it has read bronze, both in PostgreSQL. After a restart each step resumes from its checkpoint |
+| **Data freshness** | A consumer watchdog restarts a consumer that loses its Kafka group, and `/health/data` returns 503 when the newest reading is stale, so an external uptime monitor can catch a silent data stall |
+| **Data quality** | Bad readings are kept and labelled instead of being averaged into charts: calm wind, impossible values and unparseable lines each have an explicit rule |
 | **CI/CD** | GitHub Actions runs a syntax check, unit tests, Compose validation and an image build on every push and pull request. When CI passes on `main`, a second workflow deploys to Lightsail over SSH with a fast-forward-only pull |
 | **Security** | Secrets stay out of Git (server-managed `.env`, GitHub Secrets). The server uses a read-only deploy key and a pinned SSH host key. Only HTTP, HTTPS and SSH are open. PostgreSQL and Kafka are private. HTTPS comes from Let's Encrypt, and Prometheus and Kafka UI sit behind authentication |
 | **Stack** | Python 3.12 · Apache Kafka · PostgreSQL · FastAPI · Plotly Dash · Gunicorn · Nginx · Docker Compose · AWS Lightsail · GitHub Actions · Prometheus · Grafana |
@@ -54,21 +54,25 @@ container port remain private.
 ## Architecture
 
 ```text
-Historical weather source                         Live weather source
-          |                                                |
-          v                                                v
-   backfill container                               producer container
-          |                                                |
-          +--------------------> Kafka <--------------------+
-                                  |
-                                  v
-                            consumer container
-                                  |
-                                  v
-                     PostgreSQL container + host data
-                            |             |
-                            v             v
-                      aggregator       FastAPI
+Station log files (Waverly, East Street)
+          |
+          v
+   producer-v2 (live polling; backfill-v2 once for full history)
+          |
+          v
+        Kafka  (topic weather-raw-v2, one message per line)
+          |
+          v
+   consumer-v2  -->  bronze.weather_raw   (exact lines)
+                            |
+                            v
+                silver-v2  -->  silver.weather    (parsed, flagged)
+                                    |
+                                    v
+                        gold-v2  -->  gold.*      (latest + trend buckets)
+                                          |
+                                          v
+                                   api-v2 (FastAPI)
                                           |
                                           v
                                     Dash dashboard
@@ -80,17 +84,20 @@ Internet --> Lightsail firewall --> Nginx :80/:443 --> Dash :8050
                                                    --> Kafka UI :18080
 ```
 
+All four layers live in one PostgreSQL container, `postgres-v2`.
+
 ### Components
 
 | Component | Responsibility |
 | --- | --- |
-| Backfill | Reads missing historical observations and publishes them to Kafka. It never writes weather records directly to PostgreSQL. |
-| Producer | Polls the configured weather sources and publishes new observations to Kafka continuously. |
-| Kafka | Retains weather events and consumer-group offsets so ingestion can resume after an interruption. |
-| Consumer | Subscribes to the weather topic and performs idempotent PostgreSQL writes. |
-| PostgreSQL | Stores weather observations, ingestion state, and aggregate tables. |
-| Aggregator | Refreshes the historical aggregate windows used by analytics queries. |
-| FastAPI | Provides health, metrics, current-condition, and historical-data endpoints. |
+| Raw producer (`producer-v2`) | Reads new lines from the station log files and publishes each one, unchanged, to Kafka. |
+| Backfill (`backfill-v2`) | Run by hand when rebuilding from scratch: publishes every station file from line 1. |
+| Kafka | Retains raw-line events and consumer-group offsets so ingestion can resume after an interruption. |
+| Bronze consumer (`consumer-v2`) | Writes each line to `bronze.weather_raw` with idempotent inserts. |
+| Silver (`silver-v2`) | Parses new bronze lines into one reading per station and minute, with quality flags and a rejects table. |
+| Gold (`gold-v2`) | Rebuilds the latest-conditions and trend tables the API serves. |
+| PostgreSQL (`postgres-v2`) | Holds the `bronze`, `silver`, `gold` and `ops` schemas. |
+| FastAPI (`api-v2`) | Provides health, metrics, current-condition, historical-data and ingestion-status endpoints. |
 | Dash/Gunicorn | Renders the browser-based weather dashboard. |
 | Nginx | Terminates HTTPS, routes subdomains to the correct local service, and protects Prometheus and Kafka UI with Basic Authentication. |
 | Prometheus and exporters | Collect application, PostgreSQL, Kafka, and container metrics. |
@@ -99,12 +106,12 @@ Internet --> Lightsail firewall --> Nginx :80/:443 --> Dash :8050
 
 ## Medallion pipeline
 
-> **Status:** merged to `main` and validated locally (bronze, silver, gold and API all match the live pipeline). On the server it is being rolled out beside the live stack; the dashboard still reads the live pipeline until the cutover.
+> **Status:** the only pipeline since December 2026. It replaced the original
+> producer, consumer, aggregator, API and database after running beside them on
+> the server and matching their output (see [History](#history)).
 
-The medallion pipeline is a second, independent copy of the data path. It runs
-next to the live stack in its own PostgreSQL container (`postgres-v2`), shares
-the same Kafka broker, and is filled entirely from the station log files. It
-never reads or writes the live database.
+The pipeline is filled entirely from the station log files and keeps all of its
+data in one PostgreSQL container, `postgres-v2`.
 
 ### Why
 
@@ -128,8 +135,8 @@ never reads or writes the live database.
 
 ### Services
 
-All medallion services use the `medallion` Compose profile, so plain `./start`
-and the automatic deployment do not start them.
+`./start` and the automatic deployment start every service below except
+`backfill-v2`.
 
 | Service | Reads | Writes | Runs |
 | --- | --- | --- | --- |
@@ -138,8 +145,8 @@ and the automatic deployment do not start them.
 | `backfill-v2` | Every station file from line 1 | `weather-raw-v2` | Once, by hand (profile `medallion-backfill`) |
 | `consumer-v2` | `weather-raw-v2` (group `weather-bronze-v2`) | `bronze.weather_raw` | Always |
 | `silver-v2` | New bronze rows since its checkpoint | `silver.*` | Every `SILVER_INTERVAL_SECONDS` (30), batches of `SILVER_BATCH_SIZE` (5,000) |
-| `gold-v2` | `silver.weather` | `gold.*` | Every `GOLD_INTERVAL_SECONDS` (60) |
-| `api-v2` | `gold.*`, `ops.*` | — | Always; becomes the dashboard's API at cutover |
+| `gold-v2` | `silver.weather` | `gold.*` | Every `GOLD_INTERVAL_SECONDS` (180; a full refresh takes about 80 s on a 2 GB instance) |
+| `api-v2` | `gold.*`, `ops.*` | — | Always; the dashboard's API |
 
 The Kafka message for each line carries the line itself as its value and the
 station, file and line number as headers. Kafka offsets are committed only
@@ -156,23 +163,24 @@ in one transaction, so every step can be stopped and restarted safely.
 | Line that is not JSON, has no timestamp or no station | Written to `silver.weather_rejects` with the reason | — |
 
 Two examples from the real data: an East St pressure glitch in May 2025 and a
-Waverly light reading of −64,380 lux on 2026-06-15. The live pipeline averages
-these into its charts; gold leaves them out.
+Waverly light reading of −64,380 lux on 2026-06-15. The original pipeline
+averaged these into its charts; gold leaves them out.
 
-The new pipeline is about one minute behind the live one, because silver and
-gold run on their own timers after the producer.
+The newest reading on the dashboard is typically a few minutes old: the
+producer polls every 2 minutes, silver runs every 30 seconds and gold every
+3 minutes.
 
 ### Run it
 
 ```bash
-./start --medallion
+./start
 ```
 
-This creates `local-data/postgres-v2`, starts `postgres-v2`, creates the
-schemas, then starts the producer, consumer, silver, gold and API services.
-`./start --all` does not include it.
+This creates `local-data/postgres-v2`, starts `postgres-v2` and Kafka, creates
+the schemas if they are missing, then starts the producer, consumer, silver,
+gold, API and dashboard.
 
-Load the full station history once:
+On a new installation, load the full station history once:
 
 ```bash
 docker compose --profile medallion-backfill run --rm backfill-v2
@@ -199,54 +207,25 @@ docker compose exec api-v2 python -c "import urllib.request; print(urllib.reques
 `silver_pending_lines` is the number of bronze lines silver has not processed
 yet; `0` means silver and gold are caught up.
 
-### Compare with the live API
+### History
 
-```bash
-docker compose --profile medallion run --rm --no-deps api-v2 \
-  python -m weather_platform.medallion.compare_api
-```
+Until December 2026 the platform ran an earlier design: a producer and backfill
+published parsed observations to Kafka, a consumer wrote them to a `weather`
+table, and an aggregator built the trend tables. The medallion pipeline was
+built beside it, filled from the same station files, and compared bucket by
+bucket through both APIs (`weather_platform.medallion.compare_api`) before the
+dashboard was switched to it and the original services were removed.
 
-The script calls `/latest` and `/history` (every window and station) on both
-APIs and lists the differences. Expected differences are a bucket or two at the
-edges of a window, when the two pipelines last refreshed a minute apart, and
-buckets that contain a flagged reading.
+The comparison found three kinds of difference, all expected:
 
-### Cutover and rollback
+- **Flagged readings,** such as the −64,380 lux glitch, which gold leaves out.
+- **A gap in the original database** from 2026-08-14 07:00 to 2026-08-15 22:40,
+  which the medallion pipeline filled from the station files.
+- **The daylight-saving hour on 2026-11-01,** when 1–2 AM happened twice.
+  Timestamps are local time without a time zone, so that bucket mixes two
+  hours of readings in both designs.
 
-The dashboard reads whichever API `DASHBOARD_API_URL` names. Unset, it uses
-`API_BASE_URL` from `.env`, exactly as before.
-
-Switch the dashboard to the medallion pipeline:
-
-```bash
-DASHBOARD_API_URL=http://api-v2:8000 docker compose up -d --no-deps dashboard
-docker compose exec dashboard printenv API_BASE_URL
-```
-
-Roll back to the live pipeline:
-
-```bash
-docker compose up -d api producer consumer aggregator
-docker compose up -d --no-deps dashboard
-```
-
-`--no-deps` matters: the dashboard still lists the live `api` as a dependency,
-and without it Compose would start the live API again. While the dashboard is
-switched, any plain `docker compose up -d` without `DASHBOARD_API_URL` switches
-it back.
-
-### Rollout plan
-
-1. Check disk space and memory on Lightsail (bronze is about 3 GB for the full
-   history, plus write-ahead log; the new services add about 1.2 GB of memory
-   limits). Keep monitoring off during the backfill.
-2. `./start --medallion`, then run `backfill-v2` once and wait for
-   `silver_pending_lines` to reach `0`.
-3. Run `compare_api` on the server for a few days.
-4. Switch the dashboard to `api-v2`.
-5. After about a week, take a final `pg_dump` of the live database off the
-   instance, then stop and remove the live producer, consumer, aggregator, API
-   and database, and point the dashboard's dependency at `api-v2`.
+A final `pg_dump` of the original database was kept off the instance.
 
 ## Repository structure
 
@@ -265,11 +244,11 @@ it back.
 │       └── deploy.yml
 ├── src/
 │   └── weather_platform/
-│       ├── backfill.py
-│       ├── producer.py
-│       ├── consumer.py
-│       ├── aggregation.py
-│       ├── ingestion_state.py
+│       ├── backfill.py         # original pipeline (no longer run)
+│       ├── producer.py         # original pipeline; shared file-listing helper
+│       ├── consumer.py         # original pipeline; shared watchdog and parsing helpers
+│       ├── aggregation.py      # original pipeline (no longer run)
+│       ├── ingestion_state.py  # original pipeline (no longer run)
 │       ├── api.py
 │       ├── config.py
 │       ├── medallion/          # bronze, silver and gold pipeline
@@ -284,7 +263,6 @@ it back.
 │   ├── prometheus/
 │   └── grafana/
 └── local-data/                 # created at runtime and excluded from Git
-    ├── postgres/
     ├── postgres-v2/            # medallion database
     ├── kafka/
     ├── prometheus/
@@ -295,21 +273,21 @@ it back.
 
 The repository contains source code and deployment configuration. Docker builds
 the Python application image from the checked-out source and runs separate
-containers from that image for the producer, consumer, backfill, aggregator,
-API, and dashboard.
+containers from that image for the producer, consumer, silver, gold, API and
+dashboard, and for the one-off schema setup and backfill jobs.
 
 PostgreSQL and Kafka use their official images. Their persistent directories
 are bind-mounted from `local-data/` on the host:
 
 ```text
 Lightsail disk                       Container
-local-data/postgres/  <---------->   /var/lib/postgresql/data
+local-data/postgres-v2/  <------->   /var/lib/postgresql/data
 local-data/kafka/     <---------->   /var/lib/kafka/data
 ```
 
 Removing or recreating a container does not remove these directories. Running
 `./stop`, closing SSH, or rebooting the instance does not intentionally delete
-the data. Deleting `local-data/postgres`, deleting `local-data/kafka`, or
+the data. Deleting `local-data/postgres-v2`, deleting `local-data/kafka`, or
 deleting the Lightsail instance can destroy the corresponding state.
 
 Persistent storage is not a backup. Use PostgreSQL backups and Lightsail
@@ -329,7 +307,7 @@ snapshots before destructive maintenance or instance replacement.
 
 - A 64-bit Ubuntu Lightsail instance
 - 2 GB RAM for the core platform; 4 GB is recommended when monitoring tools run continuously
-- The medallion pipeline adds about 1.2 GB of container memory limits and about 4–5 GB of disk for the full raw history; check both before running it beside the live stack
+- About 4–5 GB of disk for the full raw history in bronze, plus Kafka retention
 - At least 60 GB of SSD storage for the initial deployment and retained Kafka data
 - A Lightsail SSH key
 - A static IPv4 address
@@ -357,12 +335,8 @@ Important settings include:
 | Variable | Purpose |
 | --- | --- |
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | PostgreSQL database and credentials |
-| `KAFKA_TOPIC` | Weather-event topic |
-| `KAFKA_CONSUMER_GROUP` | Consumer group whose offsets track database ingestion |
-| `PRODUCER_POLL_SECONDS` | Live-source polling interval |
-| `RECONCILIATION_LOOKBACK_DAYS` | Overlap used when reconciling source and database timestamps |
-| `API_BASE_URL` | Internal API URL used by the dashboard |
-| `DASHBOARD_API_URL` | Optional override of the dashboard's API (for example `http://api-v2:8000` at cutover). Unset in normal operation |
+| `PRODUCER_POLL_SECONDS` | How often the producer checks the station files for new lines |
+| `DASHBOARD_API_URL` | Optional override of the dashboard's API. Unset, the dashboard uses `http://api-v2:8000` |
 | `POSTGRES_V2_HOST`, `POSTGRES_V2_PORT`, `POSTGRES_V2_LOCAL_PORT` | Medallion database address and the host port bound to `127.0.0.1` |
 | `MEDALLION_RAW_TOPIC`, `MEDALLION_CONSUMER_GROUP` | Kafka topic and consumer group for the raw station lines |
 | `SILVER_BATCH_SIZE`, `SILVER_INTERVAL_SECONDS`, `GOLD_INTERVAL_SECONDS` | How much silver processes per batch and how often silver and gold run |
@@ -395,12 +369,9 @@ Open:
 http://localhost:8050
 ```
 
-The first startup can take a long time because the historical source is read,
-events are published to Kafka, and the consumer inserts them into PostgreSQL.
-The terminal running `./start` remains attached to the one-shot backfill
-container. Closing that terminal during the backfill interrupts that one
-process, but already-published Kafka messages and consumed database records
-remain persisted.
+On a new installation the dashboard is empty until the history is loaded with
+`backfill-v2` (see [Run it](#run-it)). The backfill reads every station file,
+so it takes a while; silver and gold catch up on their own afterwards.
 
 ### What `./start` does
 
@@ -409,16 +380,14 @@ remain persisted.
 1. Verifies Docker, Docker Compose, and `.env`.
 2. Creates the persistent `local-data/` directories.
 3. Builds `weather-platform-aws:local` from the current source.
-4. Starts PostgreSQL and Kafka and waits for their health checks.
-5. Starts the consumer before any backfill events are published.
-6. Compares the upstream source with stored ingestion/database timestamps.
-7. Publishes the required historical or reconciliation window through Kafka.
-8. Starts the producer, consumer, aggregator, API, and dashboard.
-9. Starts optional monitoring or administration profiles when requested.
+4. Starts `postgres-v2` and Kafka and waits for their health checks.
+5. Creates the medallion schemas if they are missing (`medallion-init`).
+6. Starts the bronze consumer before the producer publishes anything.
+7. Starts the producer, silver, gold, API and dashboard.
+8. Starts optional monitoring or administration profiles when requested.
 
-Because the consumer uses idempotent writes and the reconciliation process
-uses an overlap window, restarting safely rechecks recent data without creating
-duplicate weather records.
+The producer and silver resume from their checkpoints, so restarting does not
+re-read history or create duplicate rows.
 
 ## Operations
 
@@ -433,7 +402,7 @@ directory sizes. PostgreSQL files may be owned by the container user; if its
 reported directory size appears too small, run:
 
 ```bash
-sudo du -sh local-data/postgres
+sudo du -sh local-data/postgres-v2
 ```
 
 ### Stop the platform
@@ -451,14 +420,15 @@ everything under `local-data/`.
 ./start
 ```
 
-The platform reuses PostgreSQL and Kafka data, checks the latest timestamps,
-publishes only the required reconciliation window, and resumes live ingestion.
+The platform reuses PostgreSQL and Kafka data and resumes from its checkpoints.
 
 ### View logs
 
 ```bash
 docker compose logs --tail=100
-docker compose logs -f consumer
+docker compose logs -f consumer-v2
+docker compose logs -f silver-v2
+docker compose logs -f gold-v2
 docker compose logs -f kafka
 docker compose logs -f dashboard
 ```
@@ -478,7 +448,7 @@ docker compose exec \
   /opt/kafka/bin/kafka-consumer-groups.sh \
   --bootstrap-server kafka:9092 \
   --describe \
-  --group weather-postgres-consumer-aws
+  --group weather-bronze-v2
 ```
 
 Key columns:
@@ -487,23 +457,22 @@ Key columns:
 - `CURRENT-OFFSET`: offset committed by the consumer group
 - `LAG`: events that have not yet been committed by the consumer
 
-`LAG = 0` means the database consumer is caught up.
+`LAG = 0` means bronze is caught up. Silver's progress is in
+`/ingestion-status` (see [Check progress](#check-progress)).
 
 ### Back up PostgreSQL
 
 ```bash
 mkdir -p ~/weather-backups
-docker compose exec -T postgres sh -c \
-  'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
-  > "$HOME/weather-backups/weather-$(date +%Y%m%d-%H%M%S).sql"
+docker compose exec -T postgres-v2 sh -c \
+  'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' \
+  > "$HOME/weather-backups/weather-$(date +%Y%m%d-%H%M%S).dump"
 ```
 
 The database variables are read inside the PostgreSQL container. Store
-important backups somewhere other than the Lightsail instance.
-
-The medallion database is backed up the same way, with `postgres-v2` in place
-of `postgres`. Bronze holds the full raw history, so it is the one to keep;
-silver and gold can be rebuilt from it.
+important backups somewhere other than the Lightsail instance. Bronze holds the
+full raw history, so it is the part that matters; silver and gold can be
+rebuilt from it.
 
 ## Optional monitoring and administration
 
@@ -531,11 +500,8 @@ Start everything:
 ./start --all
 ```
 
-`--all` covers monitoring and tools only. The medallion pipeline has its own
-flag, `./start --medallion` (see [Medallion pipeline](#medallion-pipeline)).
-
-On a 2 GB instance, wait for the initial backfill and consumer catch-up to
-finish before starting monitoring or Kafka UI.
+On a 2 GB instance, wait for a backfill and silver's catch-up to finish before
+starting monitoring or Kafka UI.
 
 Prometheus, Grafana, and Kafka UI bind to the instance loopback address. Open
 SSH tunnels from the local computer when the public Nginx routes have not been
@@ -1169,9 +1135,8 @@ git pull origin main
 ./start
 ```
 
-`./start` rebuilds the application image from the new source and reconciles the
-source/database timestamps before resuming continuous services. It does not
-delete `.env` or `local-data/`.
+`./start` rebuilds the application image from the new source and restarts the
+services that changed. It does not delete `.env` or `local-data/`.
 
 If only the Nginx configuration changes, Docker does not need to restart:
 
@@ -1193,8 +1158,7 @@ cd ~/weather-analytics-platform-aws
 sudo systemctl status nginx --no-pager
 ```
 
-Run `./start` only if the application is stopped or an explicit reconciliation
-and rebuild is required.
+Run `./start` only if the application is stopped or a rebuild is required.
 
 ## Troubleshooting
 
@@ -1285,9 +1249,9 @@ public IP.
 
 ### Dashboard shows unavailable values during first startup
 
-The web container can become available before the historical consumer reaches
-zero lag. Check consumer logs and Kafka lag. Values populate as PostgreSQL
-catches up.
+The web container can become available before silver and gold have caught up.
+Check `silver_pending_lines` in `/ingestion-status` and the `silver-v2` and
+`gold-v2` logs. Values populate as gold catches up.
 
 ## Security checklist
 
@@ -1390,9 +1354,8 @@ uncommitted server-side history behind an automatic merge. `./start` rebuilds
 the application image and starts or updates the Compose services while
 retaining the server-managed `.env` and `local-data/`.
 
-Because `./start` includes reconciliation/backfill work and waits for core
-service health checks, the GitHub Actions SSH step can remain active while
-that work completes.
+Because `./start` waits for the service health checks, the GitHub Actions SSH
+step stays active until the services are up.
 
 ### Required GitHub Secrets
 
@@ -1582,6 +1545,11 @@ pending verification rather than verified.
 - Export bronze nightly to S3, so the raw history survives the loss of the
   instance.
 - Show "Calm" instead of N/A on the dashboard when the wind is calm.
+- Store timestamps in UTC, so the daylight-saving hour each November is not
+  counted twice.
+- Move the helpers the medallion code still imports from the original
+  `producer.py` and `consumer.py`, then delete the original pipeline's code.
+- Refresh gold incrementally instead of rebuilding a full year each time.
 
 ## License
 
