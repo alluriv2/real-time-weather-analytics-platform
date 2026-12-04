@@ -5,7 +5,9 @@ and small inline icons.
 
 from __future__ import annotations
 
+import math
 import time
+from datetime import datetime, timedelta
 from urllib.parse import quote
 
 import httpx
@@ -36,8 +38,206 @@ STATION_COLORS = {
 DEFAULT_STATION = WAVERLY_STATION
 
 
+# Shorter names for tight spots such as table headers.
+STATION_SHORT_LABELS = {
+    WAVERLY_STATION: "Waverly",
+    EAST_STREET_STATION: "East St",
+}
+
+
 def station_label(station: str) -> str:
     return STATION_LABELS.get(station, station)
+
+
+def station_short_label(station: str) -> str:
+    return STATION_SHORT_LABELS.get(station, station_label(station))
+
+
+def difference_header(first: str, second: str) -> str:
+    """Header for a 'second minus first' column, e.g. 'East St − Waverly'."""
+    return f"{station_short_label(second)} − {station_short_label(first)}"
+
+
+def signed_difference(value: float, decimals: int, unit: str = "") -> str:
+    """
+    A difference with its sign, e.g. '+1.2°' or '−11.1°'.
+
+    The value is rounded to display precision before the sign is chosen,
+    so a tiny difference shows as '0.0°' and never as '−0.0°'.
+    """
+    rounded = round(float(value), decimals)
+    if rounded == 0:
+        return f"{0:.{decimals}f}{unit}"
+    sign = "+" if rounded > 0 else "−"
+    return f"{sign}{abs(rounded):.{decimals}f}{unit}"
+
+
+TABLE_PAGE_SIZE = 10
+
+
+# ---------------------------------------------------------
+# Small 24-hour strips and dew point for the Now cards
+# ---------------------------------------------------------
+
+def strip_values(times, values, end, hours=24, slots=48, how="mean"):
+    """
+    The `hours` before `end` cut into `slots` equal slots, oldest first.
+
+    Each slot holds the mean (or, with how="sum", the total) of the
+    readings in it, or None when it has none. A reading exactly at a
+    slot's end belongs to that slot, so the newest reading counts.
+    """
+    width = timedelta(hours=hours) / slots
+    start = end - timedelta(hours=hours)
+    buckets = [[] for _ in range(slots)]
+    for when, value in zip(times, values):
+        if value is None or value != value or when <= start or when > end:
+            continue
+        index = min(slots - 1, int((when - start - timedelta(microseconds=1)) / width))
+        buckets[index].append(float(value))
+    if how == "sum":
+        return [sum(bucket) if bucket else None for bucket in buckets]
+    return [sum(bucket) / len(bucket) if bucket else None for bucket in buckets]
+
+
+def strip_heights(values, low=None, high=None, floor=0.08):
+    """
+    Bar heights between `floor` and 1 for strip values, scaled from `low`
+    to `high` (default: the values' own range). Missing slots are 0.
+    """
+    present = [value for value in values if value is not None]
+    if not present:
+        return [0.0 for _ in values]
+    low = min(present) if low is None else low
+    high = max(present) if high is None else high
+    span = high - low
+    heights = []
+    for value in values:
+        if value is None:
+            heights.append(0.0)
+        elif span <= 0:
+            heights.append(1.0 if value > 0 else floor)
+        else:
+            share = min(max((value - low) / span, 0.0), 1.0)
+            heights.append(floor + (1 - floor) * share)
+    return heights
+
+
+def dew_point_f(temperature_f, humidity_pct):
+    """Dew point in °F from air temperature (°F) and relative humidity (%)."""
+    if temperature_f is None or humidity_pct is None or humidity_pct <= 0:
+        return None
+    celsius = (temperature_f - 32) * 5 / 9
+    a, b = 17.62, 243.12  # Magnus coefficients over water
+    gamma = math.log(humidity_pct / 100) + a * celsius / (b + celsius)
+    dew_c = b * gamma / (a - gamma)
+    return dew_c * 9 / 5 + 32
+
+
+# ---------------------------------------------------------
+# Sunrise and sunset, measured by the light sensor
+# ---------------------------------------------------------
+
+# Light that dips or flickers for less than this (a passing storm cloud,
+# a car's headlights) is not treated as sunrise or sunset.
+SUN_MIN_RUN = timedelta(minutes=20)
+
+
+def light_transitions(times, lux, threshold, min_run=SUN_MIN_RUN):
+    """
+    When the light crossed `threshold`: (sunrises, sunsets), oldest first.
+
+    A sunrise is the first reading at or above the threshold after a dark
+    spell, and a sunset the first reading below it after a light spell.
+    Spells shorter than `min_run` in the middle of the series are folded
+    into their neighbours. Readings without a value are skipped.
+    """
+    runs = []  # [lit, first time, last time]
+    for when, value in zip(times, lux):
+        if value is None or value != value:  # None or NaN
+            continue
+        lit = value >= threshold
+        if runs and runs[-1][0] == lit:
+            runs[-1][2] = when
+        else:
+            runs.append([lit, when, when])
+
+    for index in range(1, len(runs) - 1):
+        run = runs[index]
+        if runs[index + 1][1] - run[1] < min_run:
+            run[0] = not run[0]
+
+    merged = []
+    for run in runs:
+        if merged and merged[-1][0] == run[0]:
+            merged[-1][2] = run[2]
+        else:
+            merged.append(list(run))
+
+    sunrises, sunsets = [], []
+    for previous, current in zip(merged, merged[1:]):
+        (sunrises if current[0] else sunsets).append(current[1])
+    return sunrises, sunsets
+
+
+def sun_day(times, lux, threshold, min_run=SUN_MIN_RUN):
+    """
+    The day to draw on the sun arc, from about 24 hours of light readings.
+
+    Returns None when the readings show no sunrise or sunset, or a dict:
+      phase: "day" (sun up), "evening" (set today) or "night" (before
+             the next sunrise)
+      sunrise, sunset: times; a time not yet seen is estimated from the
+             one a day earlier, which moves by only a minute or two
+      sunrise_estimated, sunset_estimated: True for estimated times
+      now: the newest reading's time
+    """
+    times = list(times)
+    lux = list(lux)
+    readings = [(when, value) for when, value in zip(times, lux) if value is not None and value == value]
+    if not readings:
+        return None
+    now, newest = readings[-1]
+    up_now = newest >= threshold
+
+    sunrises, sunsets = light_transitions(times, lux, threshold, min_run)
+    last_rise = sunrises[-1] if sunrises else None
+    last_set = sunsets[-1] if sunsets else None
+    day = timedelta(days=1)
+
+    if up_now:
+        if last_rise is None or last_set is None:
+            return None
+        return {"phase": "day", "sunrise": last_rise, "sunset": last_set + day,
+                "sunrise_estimated": False, "sunset_estimated": True, "now": now}
+
+    if last_set is None or last_rise is None:
+        return None
+    if last_set.date() == now.date() and last_rise < last_set:
+        return {"phase": "evening", "sunrise": last_rise, "sunset": last_set,
+                "sunrise_estimated": False, "sunset_estimated": False, "now": now}
+    return {"phase": "night", "sunrise": last_rise + day, "sunset": last_set + day,
+            "sunrise_estimated": True, "sunset_estimated": True, "now": now}
+
+
+def duration_text(span) -> str:
+    """A timedelta as "9 h 33 m" (or "45 m" under an hour)."""
+    minutes = max(0, round(span.total_seconds() / 60))
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} m" if hours else f"{minutes} m"
+
+
+def paginate(rows: list, page: int, size: int = TABLE_PAGE_SIZE) -> tuple[list, int, int]:
+    """
+    One page of rows: (rows on that page, page number, page count).
+
+    Pages are numbered from 1. A page outside the range is moved to the
+    nearest valid page, and an empty list is a single empty page.
+    """
+    page_count = max(1, -(-len(rows) // size))
+    page = min(max(1, int(page or 1)), page_count)
+    start = (page - 1) * size
+    return rows[start:start + size], page, page_count
 
 
 # ---------------------------------------------------------
@@ -173,3 +373,43 @@ def icon(name: str, color: str = "white") -> html.Img:
         alt="",
         **{"aria-hidden": "true"},
     )
+
+
+# ---------------------------------------------------------
+# Live badge text
+# ---------------------------------------------------------
+
+def newest_reading_time(records: dict) -> datetime | None:
+    """The newest observation time across the stations' latest readings."""
+    times = []
+    for record in (records or {}).values():
+        try:
+            times.append(datetime.fromisoformat(str(record.get("dt"))))
+        except (TypeError, ValueError):
+            continue
+    return max(times) if times else None
+
+
+def age_text(seconds: int) -> str:
+    if seconds < 90:
+        return "just now"
+    minutes = round(seconds / 60)
+    if minutes < 60:
+        return f"{minutes} min ago"
+    return f"{round(minutes / 60)} h ago"
+
+
+def live_badge_text(state: str, reading_time: datetime | None, age_seconds: int | None = None) -> str:
+    """The header badge: state is "fresh", "delayed" or "unreachable".
+
+    Fresh:   "Live · last reading 11:42 AM · 3 min ago"
+    Delayed: "Data delayed · last reading 11:42 AM" (the time is what
+             tells you how far behind the data is)
+    """
+    when = reading_time.strftime("%I:%M %p").lstrip("0") if reading_time else None
+    if state == "fresh":
+        age = age_text(age_seconds or 0)
+        return f"Live · last reading {when} · {age}" if when else f"Live · updated {age}"
+    if state == "delayed":
+        return f"Data delayed · last reading {when}" if when else "Data delayed"
+    return "API unreachable"

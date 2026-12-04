@@ -111,3 +111,20 @@ class WindTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LightRainTests(unittest.TestCase):
+    def test_drizzle_is_light(self):
+        # 0.01 in over 10 minutes is 0.06 in per hour.
+        self.assertTrue(ws.is_light_rain(0.01, 10))
+
+    def test_steady_rain_is_not_light(self):
+        # 0.04 in over 10 minutes is 0.24 in per hour.
+        self.assertFalse(ws.is_light_rain(0.04, 10))
+
+    def test_cut_off_rate_counts_as_rain(self):
+        self.assertFalse(ws.is_light_rain(0.1 / 6, 10))
+
+    def test_no_rain_is_not_light(self):
+        self.assertFalse(ws.is_light_rain(0, 10))
+        self.assertFalse(ws.is_light_rain(None, 10))

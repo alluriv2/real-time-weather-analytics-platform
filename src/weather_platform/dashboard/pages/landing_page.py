@@ -4,15 +4,26 @@ from datetime import datetime, timedelta
 import httpx
 import pandas as pd
 import plotly.graph_objects as go
-from dash import Input, Output, callback, dcc, html, register_page
+from dash import ALL, Input, Output, callback, ctx, dcc, html, register_page
 
 from weather_platform.dashboard import weather_scene as ws
 from weather_platform.dashboard.common import (
     DEFAULT_STATION,
     STATION_LABELS,
+    dew_point_f,
+    duration_text,
     fetch_history,
     fetch_latest,
     icon,
+    strip_heights,
+    strip_values,
+    sun_day,
+)
+from weather_platform.dashboard.trends import (
+    OPEN_TYPE,
+    modal_action,
+    register_trend_callbacks,
+    trend_panel,
 )
 
 
@@ -42,7 +53,7 @@ def is_number(value) -> bool:
 def fmt(value, decimals=1) -> str:
     if not is_number(value):
         return DASH
-    return f"{value:,.{decimals}f}"
+    return f"{value:.{decimals}f}"
 
 
 def clock(timestamp) -> str:
@@ -89,37 +100,89 @@ def value_near(frame, column, when, tolerance=timedelta(minutes=15)):
 # Static layout
 # ---------------------------------------------------------
 
-def card_cap(icon_name, text):
-    return html.Span([icon(icon_name, CAP_ICON), text], className="cap")
+TRENDS_HINT = "View trends →"
+
+
+def trend_card(children, metric):
+    """A card that opens the pop-up trend panel for `metric` when clicked.
+
+    Keyboard: it takes focus with Tab, and Enter or Space opens it
+    (assets/modal.js turns those keys into a click)."""
+    return html.Div(
+        children,
+        id={"type": OPEN_TYPE, "metric": metric},
+        n_clicks=0,
+        role="button",
+        tabIndex=0,
+        className="card glass trend-card",
+        **{"aria-haspopup": "dialog"},
+    )
+
+
+def card_cap(icon_name, text, trends=False):
+    """A card's title; with trends=True, a "View trends" hint on the right.
+
+    The hint is plain text: the whole card opens the trend panel."""
+    cap = html.Span([icon(icon_name, CAP_ICON), text], className="cap")
+    if not trends:
+        return cap
+    return html.Div([cap, html.Span(TRENDS_HINT, className="card-more")], className="card-head")
+
+
+MODAL_PREFIX = "modal"
 
 
 layout = html.Div(
     [
         dcc.Interval(id="now-interval", interval=120_000),
 
-        html.Section(id="now-hero", className="hero"),
-
-        html.Section(
+        html.Div(
             [
-                html.Div(
+                html.Section(id="now-hero", className="hero"),
+
+                html.Section(
                     [
-                        card_cap("clock", "Last 24 hours"),
-                        dcc.Link("Temperature trends →", href="/trends/temperature"),
+                        html.Div(
+                            [
+                                card_cap("clock", "Last 24 hours"),
+                                html.Button(TRENDS_HINT, id={"type": OPEN_TYPE, "metric": "temperature"}, n_clicks=0, className="link-button", title="Temperature trends", **{"aria-haspopup": "dialog"}),
+                            ],
+                            className="daycard-head",
+                        ),
+                        dcc.Graph(
+                            id="day-graph",
+                            config={"displayModeBar": False},
+                            style={"height": "110px", "marginTop": "14px"},
+                        ),
+                        html.Div(id="day-hours", className="hours"),
                     ],
-                    className="daycard-head",
+                    className="daycard glass",
                 ),
-                dcc.Graph(
-                    id="day-graph",
-                    config={"displayModeBar": False},
-                    style={"height": "110px", "marginTop": "14px"},
-                ),
-                html.Div(id="day-hours", className="hours"),
             ],
-            className="daycard glass",
+            className="now-top",
         ),
 
         html.Div(id="now-cards", className="cards"),
-    ]
+
+        # Pop-up trend panel: opens over the page when a card is clicked.
+        html.Div(
+            [
+                html.Div(id="modal-backdrop", className="modal-backdrop", n_clicks=0),
+                html.Div(
+                    [
+                        html.Button("✕", id="modal-close", className="modal-close", n_clicks=0, title="Close (Esc)", **{"aria-label": "Close"}),
+                        *trend_panel(MODAL_PREFIX, title_class="title modal-title"),
+                    ],
+                    className="modal-panel",
+                    role="dialog",
+                    **{"aria-modal": "true", "aria-labelledby": f"{MODAL_PREFIX}-title"},
+                ),
+            ],
+            id="trend-modal",
+            className="modal",
+        ),
+    ],
+    className="now-page",
 )
 
 
@@ -139,25 +202,14 @@ def build_hero(station, record, history):
 
     temperature = record.get("temperature")
     if is_number(temperature):
-        whole, decimal = f"{temperature:.1f}".split(".")
-        temp_display = [whole, html.Span(f".{decimal}°", className="hero-dec")]
+        temp_display = [f"{temperature:.1f}", html.Span("°", className="hero-deg")]
     else:
         temp_display = DASH
 
     observed = parse_dt(record.get("dt"))
-    speed = record.get("wind_speed")
-    if ws.is_calm(speed):
-        wind = "calm"
-    elif is_number(speed):
-        point = ws.compass_point(record.get("wind_direction"))
-        wind = f"wind {point + ' ' if point else ''}{speed:.0f} mph"
-    else:
-        wind = None
-
+    # Humidity and wind have their own cards, so the line under the
+    # temperature is just the time of day.
     parts = [part_of_day(observed) if observed else None]
-    if is_number(record.get("humidity")):
-        parts.append(f"{record['humidity']:.0f}% humidity")
-    parts.append(wind)
 
     children = [
         location,
@@ -248,19 +300,63 @@ def change_over(history, column, hours=3):
     return now_value - then_value
 
 
-def wind_speed_card(record):
+def strip(history, column, how="mean", slots=48, low=None, high=None, label=None):
+    """
+    A row of thin bars showing `column` over the last 24 hours, newest on
+    the right and a little brighter. Empty when there is no history.
+    """
+    if history.empty or column not in history.columns:
+        return html.Div(className="strip", **{"aria-hidden": "true"})
+    end = history["bucket_ts"].max()
+    values = strip_values(history["bucket_ts"], history[column], end, slots=slots, how=how)
+    heights = strip_heights(values, low=low, high=high)
+    def bar_class(index, value):
+        if value is None:
+            return "sbar gap"
+        if how == "sum" and value == 0:
+            return "sbar dry"  # a dry hour: a faint stub on the baseline
+        return "sbar now" if index == len(values) - 1 else "sbar"
+
+    bars = [
+        html.Span(className=bar_class(index, value), style={"height": f"{height * 100:.0f}%"})
+        for index, (value, height) in enumerate(zip(values, heights))
+    ]
+    extra = {"role": "img", "aria-label": label} if label else {"aria-hidden": "true"}
+    return html.Div(bars, className="strip", **extra)
+
+
+def peak_text(history, column, unit):
+    if history.empty or column not in history.columns or history[column].notna().sum() == 0:
+        return None
+    row = history.loc[history[column].idxmax()]
+    return f"peaked {row[column]:.1f}{unit} at {clock(row['bucket_ts'])}"
+
+
+def note_row(left, right=None):
+    """A card's bottom note: one part on the left, one on the right."""
+    return html.Div(
+        [html.Span(left, className="note"), html.Span(right or "", className="note")],
+        className="note-row",
+    )
+
+
+def wind_speed_card(record, history):
     speed = record.get("wind_speed") if record else None
     calm = ws.is_calm(speed)
     share = min(max(speed or 0, 0) / WIND_SCALE_MAX_MPH, 1) * 100 if is_number(speed) else 0
 
-    return dcc.Link(
+    note = ws.wind_description(speed)
+    peak = peak_text(history, "wind_speed", " mph")
+    peak_note = f"Peak {peak.removeprefix('peaked ')}" if peak else None
+
+    return trend_card(
         [
-            card_cap("wind", "Wind speed"),
+            card_cap("wind", "Wind speed", trends=True),
             html.Div(
                 ["Calm"] if calm else [fmt(speed), html.Span(" mph", className="unit")],
                 className="big",
             ),
-            html.Div(className="grow"),
+            strip(history, "wind_speed", low=0, label="Wind speed over the last 24 hours"),
             html.Div(
                 [
                     html.Div(className="scale-fill", style={"width": f"{share:.0f}%"}),
@@ -272,10 +368,9 @@ def wind_speed_card(record):
                 [html.Span(t) for t in ("Calm", "Breezy", "Strong", "Gale")],
                 className="scale-labels",
             ),
-            html.Div(ws.wind_description(speed), className="note"),
+            note_row(note, peak_note),
         ],
-        href="/trends/wind_speed",
-        className="card glass",
+        "wind_speed",
     )
 
 
@@ -298,14 +393,17 @@ def wind_direction_card(record):
             html.Span("E", className="pt e"),
             html.Span("S", className="pt s"),
             html.Span("W", className="pt w"),
-            html.Div(html.Span(className="tail"), className="needle", style={"transform": f"rotate({rotation}deg)"}),
+            # The arrow starts at the centre hub and points to where the
+            # wind comes from, matching the "WNW · from the west" text.
+            html.Div(className="needle", style={"transform": f"rotate({rotation}deg)"}),
+            html.Span(className="hub"),
         ],
         className="compass calm" if calm else "compass",
         role="img",
         **{"aria-label": "Wind is calm" if calm else f"Wind from {degrees:.0f} degrees"},
     )
 
-    # Not a link: the API keeps no wind-direction history to chart.
+    # Not clickable: the API keeps no wind-direction history to chart.
     return html.Div(
         [
             card_cap("compass", "Wind direction"),
@@ -323,28 +421,33 @@ def wind_direction_card(record):
 
 def humidity_card(record, history):
     humidity = record.get("humidity") if record else None
+    temperature = record.get("temperature") if record else None
     change = change_over(history, "humidity")
 
     if change is None:
         note = "Relative humidity"
     elif abs(change) < 2:
-        note = "Steady over the last 3 h"
+        note = "Steady over 3 h"
     else:
-        note = f"{'Up' if change > 0 else 'Down'} {abs(change):.0f} points in the last 3 h"
+        note = f"{'Up' if change > 0 else 'Down'} {abs(change):.0f} points in 3 h"
+    dew = dew_point_f(temperature, humidity) if is_number(temperature) and is_number(humidity) else None
+    dew_note = f"Dew point {dew:.0f}°" if dew is not None else None
 
-    return dcc.Link(
+    present = history["humidity"].dropna() if not history.empty and "humidity" in history.columns else []
+    low = max(0.0, float(min(present)) - 10) if len(present) else None
+
+    return trend_card(
         [
-            card_cap("drop", "Humidity"),
+            card_cap("drop", "Humidity", trends=True),
             html.Div([fmt(humidity, 0), html.Span("%", className="unit")], className="big"),
-            html.Div(className="grow"),
+            strip(history, "humidity", low=low, label="Humidity over the last 24 hours"),
             html.Div(
                 html.Div(className="bar-fill", style={"width": f"{min(max(humidity or 0, 0), 100):.0f}%"}),
                 className="bar",
             ),
-            html.Div(note, className="note"),
+            note_row(note, dew_note),
         ],
-        href="/trends/humidity",
-        className="card glass",
+        "humidity",
     )
 
 
@@ -353,13 +456,17 @@ def pressure_card(record, history):
     change = change_over(history, "pressure")
 
     if change is None:
-        trend = "hPa"
+        trend = "Pressure"
     elif abs(change) < 0.5:
-        trend = "hPa · steady"
+        trend = "Steady"
     elif abs(change) < 2:
-        trend = f"hPa · {'rising' if change > 0 else 'falling'} slowly"
+        trend = f"{'Rising' if change > 0 else 'Falling'} slowly"
     else:
-        trend = f"hPa · {'rising' if change > 0 else 'falling'}"
+        trend = "Rising" if change > 0 else "Falling"
+
+    range_note = None
+    if not history.empty and "pressure" in history.columns and history["pressure"].notna().any():
+        range_note = f"24 h range {history['pressure'].min():.0f}–{history['pressure'].max():.0f}"
 
     if is_number(pressure):
         clamped = min(max(pressure, PRESSURE_MIN_HPA), PRESSURE_MAX_HPA)
@@ -368,52 +475,40 @@ def pressure_card(record, history):
     else:
         angle = 0
 
-    return dcc.Link(
+    return trend_card(
         [
-            card_cap("gauge", "Pressure"),
+            card_cap("gauge", "Pressure", trends=True),
             html.Div(
                 [
-                    html.Div([html.Div(fmt(pressure, 0), className="big"), html.Div(trend, className="note", style={"marginTop": "6px"})]),
+                    html.Div([fmt(pressure, 0), html.Span(" hPa", className="unit")], className="big"),
                     html.Div(
                         [
+                            html.Span(str(PRESSURE_MIN_HPA), className="gauge-end"),
                             html.Div(html.Div(className="gauge-needle", style={"transform": f"rotate({angle:.0f}deg)"}), className="gauge"),
-                            html.Div([html.Span(str(PRESSURE_MIN_HPA)), html.Span(str(PRESSURE_MAX_HPA))], className="gauge-ends"),
+                            html.Span(str(PRESSURE_MAX_HPA), className="gauge-end"),
                         ],
+                        className="gauge-box",
                         role="img",
                         **{"aria-label": f"Pressure gauge from {PRESSURE_MIN_HPA} to {PRESSURE_MAX_HPA} hectopascals"},
                     ),
                 ],
-                className="split bottom",
+                className="press-top",
             ),
+            strip(history, "pressure", label="Pressure over the last 24 hours"),
+            note_row(trend, range_note),
         ],
-        href="/trends/pressure",
-        className="card glass",
+        "pressure",
     )
 
 
 def rainfall_card(history):
-    bars, total, note = [], None, "No rain data"
+    total, note = None, "No rain data"
+    labels = []
 
     if not history.empty and "rainfall" in history.columns:
         rain = history.dropna(subset=["rainfall"])
         total = float(rain["rainfall"].sum())
         last = history["bucket_ts"].max()
-
-        sums = []
-        for block in range(11, -1, -1):
-            end = last - timedelta(hours=2 * block)
-            start = end - timedelta(hours=2)
-            mask = (rain["bucket_ts"] > start) & (rain["bucket_ts"] <= end)
-            sums.append(float(rain.loc[mask, "rainfall"].sum()))
-
-        peak = max(sums) or 1
-        bars = [
-            html.Span(
-                className="rbar wet" if amount > 0 else "rbar",
-                style={"height": f"{max(amount / peak * 100, 8):.0f}%"},
-            )
-            for amount in sums
-        ]
 
         wet = rain[rain["rainfall"] > 0]
         if wet.empty:
@@ -423,67 +518,114 @@ def rainfall_card(history):
         else:
             note = f"Last 24 h · dry since {clock(wet['bucket_ts'].max())}"
 
-    return dcc.Link(
+        labels = [hour_label(last - timedelta(hours=hours)) for hours in (24, 18, 12, 6)] + ["Now"]
+
+    bars = strip(history, "rainfall", how="sum", slots=24, low=0, label="Rain per hour over the last 24 hours")
+    bars.className = "strip strip-rain"
+
+    return trend_card(
         [
-            card_cap("rain", "Rainfall"),
+            card_cap("rain", "Rainfall", trends=True),
             html.Div([fmt(total, 2), html.Span(" in", className="unit")], className="big"),
-            html.Div(className="grow"),
-            html.Div(bars, className="rbars", **{"aria-hidden": "true"}),
+            bars,
+            html.Div([html.Span(text) for text in labels], className="strip-labels"),
             html.Div(note, className="note"),
         ],
-        href="/trends/rainfall",
-        className="card glass",
+        "rainfall",
     )
 
 
-def sun_position(observed):
-    """Pixel position on the sun-path arc, by clock time (6 AM to 6 PM)."""
-    if observed is None:
-        return 10, 54, True
-    progress = (observed.hour + observed.minute / 60 - 6) / 12
-    if 0 <= progress <= 1:
-        angle = math.pi * progress
-        return 52 - 48 * math.cos(angle), 44 - 36 * math.sin(angle), False
-    return (10 if progress < 0 else 94), 54, True
+# Sun-arc geometry, in % of the .sunpath box (see style.css): the arc's
+# centre sits on the horizon at 80% down, 45% wide and 70% tall.
+SUN_ARC_CENTER_X = 50
+SUN_ARC_RADIUS_X = 45
+SUN_ARC_HORIZON_Y = 80
+SUN_ARC_RADIUS_Y = 70
+SUN_BELOW_Y = 90
+
+
+def sun_position(sun):
+    """Position of the sun dot in %: (left, top, below the horizon)."""
+    if sun is None:
+        return None
+    if sun["phase"] == "evening":
+        return SUN_ARC_CENTER_X + SUN_ARC_RADIUS_X - 3, SUN_BELOW_Y, True
+    if sun["phase"] == "night":
+        return SUN_ARC_CENTER_X - SUN_ARC_RADIUS_X + 3, SUN_BELOW_Y, True
+    length = (sun["sunset"] - sun["sunrise"]).total_seconds()
+    progress = (sun["now"] - sun["sunrise"]).total_seconds() / length if length > 0 else 0.5
+    angle = math.pi * min(1.0, max(0.0, progress))
+    return (
+        SUN_ARC_CENTER_X - SUN_ARC_RADIUS_X * math.cos(angle),
+        SUN_ARC_HORIZON_Y - SUN_ARC_RADIUS_Y * math.sin(angle),
+        False,
+    )
+
+
+def sun_notes(sun):
+    """The (left, right) notes under the sun arc; either side may be empty."""
+    if sun is None:
+        return ["Light level", ""]
+    daylight = duration_text(sun["sunset"] - sun["sunrise"])
+    if sun["phase"] == "day":
+        return [f"~{daylight} of daylight", f"Sets in {duration_text(sun['sunset'] - sun['now'])}"]
+    if sun["phase"] == "evening":
+        return [f"{daylight} of daylight", "Sun has set"]
+    return ["", f"Sunrise in {duration_text(sun['sunrise'] - sun['now'])}"]
+
+
+def sun_time_label(when, estimated):
+    return ("~" if estimated else "") + clock(when)
 
 
 def light_card(record, history):
     lux = record.get("lux") if record else None
-    observed = parse_dt(record.get("dt")) if record else None
 
-    note = "Light level"
-    if is_number(lux) and lux < ws.TWILIGHT_LUX:
-        note = "Dark"
-    if not history.empty and history["lux"].notna().any():
-        peak_row = history.loc[history["lux"].idxmax()]
-        if peak_row["lux"] >= ws.DAYLIGHT_LUX:
-            peak = peak_row["lux"]
-            peak_text = f"{peak / 1000:.0f}k" if peak >= 10_000 else f"{peak:,.0f}"
-            note = f"{note} · peaked {peak_text} lx at {clock(peak_row['bucket_ts'])}"
+    sun = None
+    if not history.empty and "lux" in history.columns and history["lux"].notna().any():
+        sun = sun_day(history["bucket_ts"], history["lux"], ws.TWILIGHT_LUX)
 
-    left, top, below = sun_position(observed)
+    position = sun_position(sun)
+    arc_children = [html.Div(className="arc"), html.Div(className="horizon")]
+    if position is not None:
+        left, top, below = position
+        arc_children.append(
+            html.Div(className="sun down" if below else "sun", style={"left": f"{left:.1f}%", "top": f"{top:.1f}%"})
+        )
 
-    return dcc.Link(
+    if sun is None:
+        rise_text = set_text = DASH
+        rise_title = set_title = "Not enough light readings yet"
+    else:
+        rise_text = sun_time_label(sun["sunrise"], sun["sunrise_estimated"])
+        set_text = sun_time_label(sun["sunset"], sun["sunset_estimated"])
+        rise_title = "Expected sunrise, from yesterday's" if sun["sunrise_estimated"] else "Sunrise, measured by the light sensor"
+        set_title = "Expected sunset, from yesterday's" if sun["sunset_estimated"] else "Sunset, measured by the light sensor"
+
+    left, right = sun_notes(sun)
+    notes = [html.Span(left, className="note"), html.Span(right, className="note")]
+
+    return trend_card(
         [
-            card_cap("sun", "Light"),
+            card_cap("sun", "Light", trends=True),
+            html.Div([fmt(lux, 0), html.Span(" lx", className="unit")], className="big"),
             html.Div(
                 [
-                    html.Div([html.Div([fmt(lux, 0), html.Span(" lx", className="unit")], className="big"), html.Div(note, className="note", style={"marginTop": "6px"})]),
+                    html.Div(arc_children, className="sunpath", **{"aria-hidden": "true"}),
                     html.Div(
                         [
-                            html.Div(className="arc"),
-                            html.Div(className="horizon"),
-                            html.Div(className="sun down" if below else "sun", style={"left": f"{left:.0f}px", "top": f"{top:.0f}px"}),
+                            html.Span(rise_text, title=rise_title),
+                            html.Span(set_text, title=set_title),
                         ],
-                        className="sunpath",
-                        **{"aria-hidden": "true"},
+                        className="sun-times",
+                        **{"aria-label": f"Sunrise {rise_text}, sunset {set_text}"},
                     ),
                 ],
-                className="split bottom",
+                className="sunbox",
             ),
+            html.Div(notes, className="light-notes"),
         ],
-        href="/trends/lux",
-        className="card glass",
+        "lux",
     )
 
 
@@ -513,7 +655,7 @@ def update_now(_, station):
         history = history[history["station"] == station].reset_index(drop=True)
 
     cards = [
-        wind_speed_card(record),
+        wind_speed_card(record, history),
         wind_direction_card(record),
         humidity_card(record, history),
         pressure_card(record, history),
@@ -527,3 +669,19 @@ def update_now(_, station):
         build_hours(history),
         cards,
     )
+
+
+@callback(
+    Output(f"{MODAL_PREFIX}-metric", "data"),
+    Output("trend-modal", "className"),
+    Input({"type": OPEN_TYPE, "metric": ALL}, "n_clicks"),
+    Input("modal-close", "n_clicks"),
+    Input("modal-backdrop", "n_clicks"),
+    prevent_initial_call=True,
+)
+def toggle_modal(_opens, _close, _backdrop):
+    value = ctx.triggered[0]["value"] if ctx.triggered else None
+    return modal_action(ctx.triggered_id, value)
+
+
+register_trend_callbacks(MODAL_PREFIX)

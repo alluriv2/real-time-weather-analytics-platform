@@ -35,6 +35,7 @@ FOG_MAX_WIND_MPH = 2.0
 OVERCAST_RATIO = 0.35        # daylight below 35% of clear-sky: overcast
 CLEAR_SKY_WINDOW = timedelta(minutes=30)
 CALM_MPH = 0.5
+LIGHT_RAIN_IN_PER_HOUR = 0.1  # below this rate: light rain (drizzle)
 
 TIMES_OF_DAY = ("night", "dawn", "day", "dusk")
 WEATHER_STATES = ("clear", "sunny", "overcast", "rain", "snow", "fog")
@@ -158,6 +159,17 @@ def weather_state(
         return "sunny"
 
     return "clear"
+
+
+def is_light_rain(recent_rain_in: float | None, minutes: float) -> bool:
+    """True when rain is falling, but slower than LIGHT_RAIN_IN_PER_HOUR.
+
+    recent_rain_in is the total over the last `minutes`. No rain, or no
+    reading, is not light rain.
+    """
+    if not recent_rain_in or recent_rain_in <= 0 or minutes <= 0:
+        return False
+    return recent_rain_in * 60 / minutes < LIGHT_RAIN_IN_PER_HOUR
 
 
 def scene_class(tod: str, weather: str) -> str:

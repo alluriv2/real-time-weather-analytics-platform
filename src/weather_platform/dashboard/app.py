@@ -17,19 +17,15 @@ from weather_platform.dashboard.common import (
     fetch_latest,
     get_json,
     icon,
+    live_badge_text,
+    newest_reading_time,
 )
 
-
-FONTS_URL = (
-    "https://fonts.googleapis.com/css2?"
-    "family=Inter:wght@400;500;600&family=Outfit:wght@200;300;400;500&display=swap"
-)
 
 app = Dash(
     __name__,
     use_pages=True,
     suppress_callback_exceptions=True,
-    external_stylesheets=[FONTS_URL],
     title="Weather Analytics",
     update_title=None,
 )
@@ -109,19 +105,8 @@ header = html.Header(
             href="/",
             className="brand",
         ),
-        html.Nav(
-            [
-                dcc.Link("Now", href="/", id="nav-now", className="navlink"),
-                dcc.Link(
-                    "Trends",
-                    href="/trends/temperature",
-                    id="nav-trends",
-                    className="navlink",
-                ),
-            ],
-            className="navpill glass",
-            **{"aria-label": "Pages"},
-        ),
+        # Shown on Trends pages only: the way back to the Now page.
+        dcc.Link("← Now", href="/", id="nav-back", className="nav-back"),
         html.Div(className="spacer"),
         html.Span(
             [html.Span(className="live-dot"), html.Span("Connecting…", id="live-text")],
@@ -180,33 +165,21 @@ app.layout = html.Div(
 # ---------------------------------------------------------
 
 @app.callback(
-    Output("nav-now", "className"),
-    Output("nav-trends", "className"),
     Output("station-wrap", "style"),
+    Output("nav-back", "style"),
     Input("url", "pathname"),
 )
 def update_nav(pathname):
+    # The station switch belongs to the Now page; Trends has its own.
+    # The "← Now" link is only needed away from the Now page.
     on_trends = (pathname or "").startswith("/trends")
-    return (
-        "navlink" if on_trends else "navlink active",
-        "navlink active" if on_trends else "navlink",
-        # The station switch belongs to the Now page; Trends has its own.
-        {"display": "none"} if on_trends else {},
-    )
+    hidden = {"display": "none"}
+    return (hidden, {}) if on_trends else ({}, hidden)
 
 
 # ---------------------------------------------------------
 # Live badge
 # ---------------------------------------------------------
-
-def describe_age(seconds: int) -> str:
-    if seconds < 90:
-        return "just now"
-    minutes = round(seconds / 60)
-    if minutes < 60:
-        return f"{minutes} min ago"
-    return f"{round(minutes / 60)} h ago"
-
 
 @app.callback(
     Output("live-text", "children"),
@@ -214,25 +187,33 @@ def describe_age(seconds: int) -> str:
     Input("live-interval", "n_intervals"),
 )
 def update_live_badge(_):
+    # The clock time comes from the newest /latest reading; the age
+    # comes from /health/data, which works it out on the database clock.
     try:
         payload = get_json("/health/data", timeout=5.0)
         age = int(payload.get("newest_observation_age_seconds", 0))
-        return f"Live · updated {describe_age(age)}", "live"
+        return live_badge_text("fresh", newest_reading_time(fetch_latest()), age), "live"
     except httpx.HTTPStatusError:
-        return "Data delayed", "live stale"
+        return live_badge_text("delayed", newest_reading_time(fetch_latest())), "live stale"
     except (httpx.HTTPError, ValueError):
-        return "API unreachable", "live stale"
+        return live_badge_text("unreachable", None), "live stale"
 
 
 # ---------------------------------------------------------
 # Sky scene: time of day + weather for the selected station
 # ---------------------------------------------------------
 
+RECENT_RAIN_MINUTES = 10
+
+
 def current_scene(station: str):
-    """(tod, weather, record) for a station; night/clear if data is missing."""
+    """(tod, weather, record, light_rain) for a station.
+
+    Night/clear if data is missing. light_rain is True for drizzle.
+    """
     record = fetch_latest().get(station)
     if not record:
-        return "night", "clear", None
+        return "night", "clear", None, False
 
     try:
         observed = datetime.fromisoformat(str(record.get("dt")))
@@ -247,7 +228,7 @@ def current_scene(station: str):
     try:
         rain = fetch_history("day", station=station, metric="rainfall")
         if not rain.empty:
-            cutoff = rain["bucket_ts"].max() - timedelta(minutes=10)
+            cutoff = rain["bucket_ts"].max() - timedelta(minutes=RECENT_RAIN_MINUTES)
             recent_rain = float(rain.loc[rain["bucket_ts"] > cutoff, "rainfall"].sum())
 
         if tod == "day":
@@ -271,7 +252,10 @@ def current_scene(station: str):
         reference_lux=reference,
         tod=tod,
     )
-    return tod, weather, record
+    light_rain = weather == "rain" and weather_scene.is_light_rain(
+        recent_rain, RECENT_RAIN_MINUTES
+    )
+    return tod, weather, record, light_rain
 
 
 @app.callback(
@@ -282,7 +266,7 @@ def current_scene(station: str):
     Input("url", "pathname"),
 )
 def update_scene(_, station, pathname):
-    tod, weather, record = current_scene(station or DEFAULT_STATION)
+    tod, weather, record, light_rain = current_scene(station or DEFAULT_STATION)
 
     tilt = 0.0
     if record:
@@ -292,8 +276,9 @@ def update_scene(_, station, pathname):
         )
 
     page = "page-trends" if (pathname or "").startswith("/trends") else "page-now"
+    drizzle = " rain-light" if light_rain else ""
     return (
-        f"app {weather_scene.scene_class(tod, weather)} {page}",
+        f"app {weather_scene.scene_class(tod, weather)}{drizzle} {page}",
         {"transform": f"rotate({tilt}deg)"},
     )
 
