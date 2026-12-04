@@ -217,6 +217,12 @@ SILVER_INTERVAL_SECONDS = max(
     float(os.getenv("SILVER_INTERVAL_SECONDS", "30")),
 )
 
+# Gold refresh: seconds between rebuilds of the gold tables.
+GOLD_INTERVAL_SECONDS = max(
+    1.0,
+    float(os.getenv("GOLD_INTERVAL_SECONDS", "60")),
+)
+
 # /health/data reports unhealthy when the newest write to weather_latest
 # is older than this.
 DATA_STALE_SECONDS = max(
