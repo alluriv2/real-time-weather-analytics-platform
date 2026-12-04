@@ -94,6 +94,16 @@ class WindTests(unittest.TestCase):
         self.assertEqual(ws.compass_name(315), "northwest")
         self.assertEqual(ws.compass_name(170), "south")
 
+    def test_compass_name_matches_the_16_point_label(self):
+        self.assertEqual(ws.compass_name(107), "east-southeast")
+        self.assertEqual(ws.compass_name(292), "west-northwest")
+        self.assertEqual(ws.compass_name(20), "north-northeast")
+        self.assertEqual(ws.compass_name(355), "north")
+        self.assertIsNone(ws.compass_name(None))
+        for degrees in range(0, 360, 5):
+            point = ws.compass_point(degrees)
+            self.assertEqual(ws.compass_name(degrees), ws.COMPASS_NAMES[point])
+
     def test_calm_and_description(self):
         self.assertTrue(ws.is_calm(0.2))
         self.assertFalse(ws.is_calm(None))
