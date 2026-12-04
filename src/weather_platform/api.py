@@ -2,6 +2,7 @@ from time import perf_counter
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
@@ -11,7 +12,14 @@ from prometheus_client import (
     generate_latest,
 )
 
-from weather_platform.config import DATA_STALE_SECONDS, POSTGRES_CONFIG
+from weather_platform.config import (
+    API_AGGREGATES_TABLE,
+    API_INGESTION_STATE_TABLE,
+    API_INGESTION_STATUS_MODE,
+    API_LATEST_TABLE,
+    DATA_STALE_SECONDS,
+    POSTGRES_CONFIG,
+)
 
 
 app = FastAPI(
@@ -86,6 +94,23 @@ VALID_WINDOWS = {
 }
 
 
+def table_name(qualified_name):
+    """
+    Turn "table" or "schema.table" into a safely quoted SQL identifier.
+    """
+    parts = qualified_name.split(".")
+
+    if not 1 <= len(parts) <= 2 or not all(parts):
+        raise ValueError(f"Invalid table name: {qualified_name!r}")
+
+    return sql.Identifier(*parts)
+
+
+LATEST_TABLE = table_name(API_LATEST_TABLE)
+AGGREGATES_TABLE = table_name(API_AGGREGATES_TABLE)
+INGESTION_STATE_TABLE = table_name(API_INGESTION_STATE_TABLE)
+
+
 def get_connection():
     return psycopg.connect(
         **POSTGRES_CONFIG,
@@ -119,7 +144,7 @@ async def record_http_metrics(request: Request, call_next):
 
 
 def refresh_ingestion_metrics():
-    query = """
+    query = sql.SQL("""
         SELECT
             station,
             source_latest_ts,
@@ -142,8 +167,8 @@ def refresh_ingestion_metrics():
                     consumer_latest_ts
                 )
             ) AS requires_backfill
-        FROM ingestion_state;
-    """
+        FROM {table};
+    """).format(table=INGESTION_STATE_TABLE)
 
     INGESTION_GAP.clear()
     INGESTION_REQUIRES_BACKFILL.clear()
@@ -251,12 +276,12 @@ def health_data():
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    sql.SQL("""
                     SELECT EXTRACT(EPOCH FROM (
                         LOCALTIMESTAMP - MAX(updated_at)
                     )) AS age_seconds
-                    FROM weather_latest;
-                    """
+                    FROM {table};
+                    """).format(table=LATEST_TABLE)
                 )
                 row = cur.fetchone()
     except psycopg.Error as exc:
@@ -297,8 +322,13 @@ def ingestion_status():
 
     ``requires_backfill`` becomes true when the database is behind any
     known upstream watermark. The reconciler repairs that condition.
+
+    The medallion API reports its own pipeline's progress instead.
     """
-    query = """
+    if API_INGESTION_STATUS_MODE == "medallion":
+        return medallion_ingestion_status()
+
+    query = sql.SQL("""
         SELECT
             station,
             source_latest_ts,
@@ -329,9 +359,9 @@ def ingestion_status():
                     consumer_latest_ts
                 )
             ) AS requires_backfill
-        FROM ingestion_state
+        FROM {table}
         ORDER BY station;
-    """
+    """).format(table=INGESTION_STATE_TABLE)
 
     try:
         with get_connection() as conn:
@@ -348,6 +378,84 @@ def ingestion_status():
     return {
         "reconciliation_schedule": "every 5 minutes",
         "stations": rows,
+    }
+
+
+MEDALLION_STATIONS_SQL = """
+    WITH stations AS (
+        SELECT station FROM ops.source_checkpoint
+        UNION
+        SELECT station FROM gold.weather_latest
+    )
+    SELECT
+        s.station,
+        c.source_file,
+        c.lines_published,
+        c.updated_at AS producer_checked_at,
+        b.ingested_at AS bronze_latest_ingested_at,
+        sv.latest_dt AS silver_latest_dt,
+        g.dt AS gold_latest_dt,
+        g.updated_at AS gold_latest_updated_at
+    FROM stations s
+    LEFT JOIN ops.source_checkpoint c ON c.station = s.station
+    LEFT JOIN gold.weather_latest g ON g.station = s.station
+    LEFT JOIN LATERAL (
+        SELECT r.ingested_at
+        FROM bronze.weather_raw r
+        WHERE r.station = s.station
+        ORDER BY r.id DESC
+        LIMIT 1
+    ) b ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT MAX(w.dt) AS latest_dt
+        FROM silver.weather w
+        WHERE w.station = s.station
+    ) sv ON TRUE
+    ORDER BY s.station;
+"""
+
+MEDALLION_PIPELINE_SQL = """
+    SELECT
+        t.last_bronze_id AS silver_last_bronze_id,
+        (SELECT MAX(id) FROM bronze.weather_raw) AS bronze_latest_id,
+        GREATEST(
+            COALESCE((SELECT MAX(id) FROM bronze.weather_raw), 0)
+                - t.last_bronze_id,
+            0
+        ) AS silver_pending_lines,
+        t.updated_at AS silver_checkpoint_updated_at,
+        (SELECT MAX(updated_at) FROM gold.weather_aggregates)
+            AS gold_aggregates_refreshed_at
+    FROM ops.transform_state t
+    WHERE t.layer = 'silver';
+"""
+
+
+def medallion_ingestion_status():
+    """
+    Report how far each medallion layer has got, per station.
+
+    Every number comes from an index or a primary key, so this stays
+    quick even with millions of bronze lines.
+    """
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(MEDALLION_STATIONS_SQL)
+                stations = cur.fetchall()
+                cur.execute(MEDALLION_PIPELINE_SQL)
+                pipeline = cur.fetchone()
+
+    except psycopg.Error as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Ingestion status query failed: {exc}",
+        )
+
+    return {
+        "pipeline": "medallion",
+        "layers": pipeline or {},
+        "stations": stations,
     }
 
 
@@ -378,7 +486,7 @@ def latest(
             },
         )
 
-    query = """
+    query = sql.SQL("""
         SELECT
             station,
             dt,
@@ -390,16 +498,16 @@ def latest(
             lux,
             rain_inches,
             updated_at
-        FROM weather_latest
-    """
+        FROM {table}
+    """).format(table=LATEST_TABLE)
 
     params = []
 
     if station:
-        query += " WHERE station = %s"
+        query += sql.SQL(" WHERE station = %s")
         params.append(station)
 
-    query += " ORDER BY station;"
+    query += sql.SQL(" ORDER BY station;")
 
     try:
         with get_connection() as conn:
@@ -476,17 +584,21 @@ def history(
     if metric:
         database_column = HISTORY_METRIC_MAP[metric]
 
-        query = f"""
+        query = sql.SQL("""
             SELECT
                 bucket_ts,
                 station,
-                {database_column} AS {metric}
-            FROM weather_aggregates
+                {column} AS {alias}
+            FROM {table}
             WHERE window_name = %s
-        """
+        """).format(
+            column=sql.Identifier(database_column),
+            alias=sql.Identifier(metric),
+            table=AGGREGATES_TABLE,
+        )
 
     else:
-        query = """
+        query = sql.SQL("""
             SELECT
                 window_name,
                 bucket_ts,
@@ -499,15 +611,15 @@ def history(
                 lux_avg_lx,
                 rain_inc_in,
                 updated_at
-            FROM weather_aggregates
+            FROM {table}
             WHERE window_name = %s
-        """
+        """).format(table=AGGREGATES_TABLE)
 
     if station:
-        query += " AND station = %s"
+        query += sql.SQL(" AND station = %s")
         params.append(station)
 
-    query += " ORDER BY bucket_ts, station;"
+    query += sql.SQL(" ORDER BY bucket_ts, station;")
 
     try:
         with get_connection() as conn:

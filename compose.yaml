@@ -30,6 +30,117 @@ services:
     restart: unless-stopped
     networks: [weather]
 
+  # -------------------------------------------------------
+  # Medallion pipeline (profile: medallion). Runs beside the
+  # live stack and never touches the live postgres service.
+  # -------------------------------------------------------
+  postgres-v2:
+    image: postgres:17
+    env_file: [.env]
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - ./local-data/postgres-v2:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_V2_LOCAL_PORT:-55432}:5432"
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    mem_limit: 320m
+    restart: unless-stopped
+    networks: [weather]
+    profiles: [medallion]
+
+  medallion-init:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.schema]
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 128m
+    profiles: [medallion]
+
+  consumer-v2:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.bronze_consumer]
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    mem_limit: 192m
+    profiles: [medallion]
+
+  producer-v2:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.raw_producer]
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    mem_limit: 160m
+    profiles: [medallion]
+
+  silver-v2:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.silver]
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+    mem_limit: 192m
+    profiles: [medallion]
+
+  gold-v2:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.gold]
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+    mem_limit: 160m
+    profiles: [medallion]
+
+  # Same API code as the live api, reading the gold and ops tables in
+  # postgres-v2. Not published; reach it from the compose network as
+  # http://api-v2:8000 (compare: see weather_platform/medallion/compare_api.py).
+  api-v2:
+    <<: *weather-service
+    command: [uvicorn, weather_platform.api:app, --host, 0.0.0.0, --port, "8000"]
+    environment:
+      POSTGRES_HOST: ${POSTGRES_V2_HOST:-postgres-v2}
+      POSTGRES_PORT: ${POSTGRES_V2_PORT:-5432}
+      API_LATEST_TABLE: gold.weather_latest
+      API_AGGREGATES_TABLE: gold.weather_aggregates
+      API_INGESTION_STATE_TABLE: ops.ingestion_state
+      API_INGESTION_STATUS_MODE: medallion
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://localhost:8000/health", timeout=5)']
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    mem_limit: 160m
+    profiles: [medallion]
+
+  # One-off: sends the full station history to the raw topic.
+  # Run by hand, once: docker compose --profile medallion-backfill run --rm backfill-v2
+  backfill-v2:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.raw_producer, --backfill]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 192m
+    profiles: [medallion-backfill]
+
   kafka:
     image: apache/kafka:4.3.1
     environment:
@@ -76,6 +187,10 @@ services:
   dashboard:
     <<: *weather-service
     command: [gunicorn, --bind, "0.0.0.0:8050", --workers, "1", --threads, "2", --timeout, "120", weather_platform.dashboard.app:server]
+    environment:
+      # Which API the dashboard reads. Unset: the same as before (API_BASE_URL
+      # from .env). Switch to the medallion API with DASHBOARD_API_URL=http://api-v2:8000
+      API_BASE_URL: ${DASHBOARD_API_URL:-${API_BASE_URL:-http://api:8000}}
     depends_on:
       api:
         condition: service_healthy
