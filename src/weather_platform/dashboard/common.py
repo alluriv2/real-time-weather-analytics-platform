@@ -402,11 +402,11 @@ def age_text(seconds: int) -> str:
 def live_badge_text(state: str, reading_time: datetime | None, age_seconds: int | None = None) -> str:
     """The header badge: state is "fresh", "delayed" or "unreachable".
 
-    Fresh:   "Live · last reading 11:42 AM · 3 min ago"
-    Delayed: "Data delayed · last reading 11:42 AM" (the time is what
+    Fresh:   "Live · last reading Dec 4, 11:42 AM · 3 min ago"
+    Delayed: "Data delayed · last reading Dec 4, 11:42 AM" (the time is what
              tells you how far behind the data is)
     """
-    when = reading_time.strftime("%I:%M %p").lstrip("0") if reading_time else None
+    when = f"{reading_time:%b} {reading_time.day}, {reading_time:%-I:%M %p}" if reading_time else None
     if state == "fresh":
         age = age_text(age_seconds or 0)
         return f"Live · last reading {when} · {age}" if when else f"Live · updated {age}"

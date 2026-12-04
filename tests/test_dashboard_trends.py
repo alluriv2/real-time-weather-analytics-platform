@@ -180,3 +180,22 @@ class TableNoteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TimeTextTests(unittest.TestCase):
+    def test_short_windows_use_the_weekday(self):
+        from datetime import datetime
+        from weather_platform.dashboard.trends import time_text
+        when = datetime(2026, 12, 4, 15, 5)
+        self.assertEqual(time_text(when, "day"), "Fri 3:05 PM")
+        self.assertEqual(time_text(when, "week"), "Fri 3:05 PM")
+
+    def test_month_uses_the_date(self):
+        from datetime import datetime
+        from weather_platform.dashboard.trends import time_text
+        self.assertEqual(time_text(datetime(2026, 11, 13, 15, 5), "month"), "Nov 13, 3:05 PM")
+
+    def test_year_adds_the_year(self):
+        from datetime import datetime
+        from weather_platform.dashboard.trends import time_text
+        self.assertEqual(time_text(datetime(2025, 12, 10, 9, 0), "year"), "Dec 10, 2025, 9:00 AM")
