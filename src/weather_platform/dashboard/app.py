@@ -8,7 +8,7 @@ from dash import Dash, Input, Output, dcc, html, page_container
 from flask import Response
 
 from weather_platform.config import API_BASE_URL, DASH_HOST, DASH_PORT
-from weather_platform.dashboard import weather_scene
+from weather_platform.dashboard import sky_icon, weather_scene
 from weather_platform.dashboard.common import (
     DEFAULT_STATION,
     STATION_LABELS,
@@ -64,7 +64,6 @@ def sky_layers():
     return html.Div(
         [
             html.Div(className="fx stars"),
-            html.Div(className="fx glow"),
             html.Div(
                 [
                     html.Div(className="cloud c1"),
@@ -207,13 +206,14 @@ RECENT_RAIN_MINUTES = 10
 
 
 def current_scene(station: str):
-    """(tod, weather, record, light_rain) for a station.
+    """(tod, weather, record, light_rain, icon) for a station.
 
-    Night/clear if data is missing. light_rain is True for drizzle.
+    Night/clear if data is missing. light_rain is True for drizzle;
+    icon is the sun/moon icon key from sky_icon (None without data).
     """
     record = fetch_latest().get(station)
     if not record:
-        return "night", "clear", None, False
+        return "night", "clear", None, False, None
 
     try:
         observed = datetime.fromisoformat(str(record.get("dt")))
@@ -255,7 +255,8 @@ def current_scene(station: str):
     light_rain = weather == "rain" and weather_scene.is_light_rain(
         recent_rain, RECENT_RAIN_MINUTES
     )
-    return tod, weather, record, light_rain
+    icon = sky_icon.icon_key(tod, weather, observed.hour, lux, reference)
+    return tod, weather, record, light_rain, icon
 
 
 @app.callback(
@@ -266,7 +267,7 @@ def current_scene(station: str):
     Input("url", "pathname"),
 )
 def update_scene(_, station, pathname):
-    tod, weather, record, light_rain = current_scene(station or DEFAULT_STATION)
+    tod, weather, record, light_rain, icon = current_scene(station or DEFAULT_STATION)
 
     tilt = 0.0
     if record:
@@ -277,8 +278,9 @@ def update_scene(_, station, pathname):
 
     page = "page-trends" if (pathname or "").startswith("/trends") else "page-now"
     drizzle = " rain-light" if light_rain else ""
+    icon_class = f" icon-{icon}" if icon else ""
     return (
-        f"app {weather_scene.scene_class(tod, weather)}{drizzle} {page}",
+        f"app {weather_scene.scene_class(tod, weather)}{drizzle}{icon_class} {page}",
         {"transform": f"rotate({tilt}deg)"},
     )
 

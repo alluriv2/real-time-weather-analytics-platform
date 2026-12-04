@@ -72,6 +72,43 @@ def signed_difference(value: float, decimals: int, unit: str = "") -> str:
     return f"{sign}{abs(rounded):.{decimals}f}{unit}"
 
 
+
+def thousands(value: float) -> str:
+    """
+    A light reading the way the dashboard shows it: the full number below
+    1,000 ('450') and thousands with one decimal from there up ('12.3K').
+
+    Rounding comes first, so 999.6 shows as '1.0K', never as '1000'.
+    """
+    whole = round(float(value))
+    if abs(whole) < 1000:
+        return f"{abs(whole) if whole == 0 else whole:d}"
+    return f"{float(value) / 1000:.1f}K"
+
+
+def signed_thousands(value: float, unit: str = "") -> str:
+    """A light difference with its sign, e.g. '+1.2K lx' or '−450 lx'."""
+    whole = round(float(value))
+    if whole == 0:
+        return f"0{unit}"
+    sign = "+" if whole > 0 else "−"
+    return f"{sign}{thousands(abs(float(value)))}{unit}"
+
+
+def thousands_ticks(top: float, count: int = 4) -> tuple[list[float], list[str]]:
+    """
+    Round tick values from 0 up past `top`, labelled like thousands() but
+    without a trailing '.0' ('0', '500', '20K', '2.5K').
+    """
+    if not top or top <= 0 or top != top:
+        return [0.0], ["0"]
+    raw = top / count
+    magnitude = 10 ** math.floor(math.log10(raw))
+    step = next(m * magnitude for m in (1, 2, 2.5, 5, 10) if m * magnitude >= raw)
+    values = [step * index for index in range(int(top // step) + 2)]
+    labels = [thousands(v).replace(".0K", "K") for v in values]
+    return values, labels
+
 TABLE_PAGE_SIZE = 10
 
 
@@ -402,14 +439,14 @@ def age_text(seconds: int) -> str:
 def live_badge_text(state: str, reading_time: datetime | None, age_seconds: int | None = None) -> str:
     """The header badge: state is "fresh", "delayed" or "unreachable".
 
-    Fresh:   "Live · last reading Dec 4, 11:42 AM · 3 min ago"
-    Delayed: "Data delayed · last reading Dec 4, 11:42 AM" (the time is what
+    Fresh:   "Live · Last Updated Dec 4, 11:42 AM · 3 min ago"
+    Delayed: "Data delayed · Last Updated Dec 4, 11:42 AM" (the time is what
              tells you how far behind the data is)
     """
     when = f"{reading_time:%b} {reading_time.day}, {reading_time:%-I:%M %p}" if reading_time else None
     if state == "fresh":
         age = age_text(age_seconds or 0)
-        return f"Live · last reading {when} · {age}" if when else f"Live · updated {age}"
+        return f"Live · Last Updated {when} · {age}" if when else f"Live · updated {age}"
     if state == "delayed":
-        return f"Data delayed · last reading {when}" if when else "Data delayed"
+        return f"Data delayed · Last Updated {when}" if when else "Data delayed"
     return "API unreachable"

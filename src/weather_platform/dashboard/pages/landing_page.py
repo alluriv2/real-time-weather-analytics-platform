@@ -1,13 +1,15 @@
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pandas as pd
 import plotly.graph_objects as go
-from dash import ALL, Input, Output, callback, ctx, dcc, html, register_page
+from dash import ALL, Input, Output, callback, clientside_callback, ctx, dcc, html, register_page
 
+from weather_platform.dashboard import sky_icon
 from weather_platform.dashboard import weather_scene as ws
 from weather_platform.dashboard.common import (
+    thousands,
     DEFAULT_STATION,
     STATION_LABELS,
     dew_point_f,
@@ -135,6 +137,8 @@ MODAL_PREFIX = "modal"
 layout = html.Div(
     [
         dcc.Interval(id="now-interval", interval=120_000),
+        # The sun/moon icon beside the temperature (see sky_icon.py).
+        dcc.Store(id="sky-icon-data"),
 
         html.Div(
             [
@@ -190,13 +194,25 @@ layout = html.Div(
 # Pieces
 # ---------------------------------------------------------
 
+def hero_row(temp_display):
+    """The temperature with the sun/moon icon on its right. The icon's
+    picture is filled in by the two callbacks at the end of this file."""
+    return html.Div(
+        [
+            html.H1(temp_display, className="hero-temp"),
+            html.Img(id="sky-icon", className="sky-icon is-hidden", alt=""),
+        ],
+        className="hero-row",
+    )
+
+
 def build_hero(station, record, history):
     location = html.Div([icon("pin", "rgba(226,232,255,0.85)"), f"{STATION_LABELS.get(station, station)} station"], className="hero-loc")
 
     if not record:
         return [
             location,
-            html.H1(DASH, className="hero-temp"),
+            hero_row(DASH),
             html.Div("Waiting for the latest reading", className="hero-sub"),
         ]
 
@@ -213,7 +229,7 @@ def build_hero(station, record, history):
 
     children = [
         location,
-        html.H1(temp_display, className="hero-temp"),
+        hero_row(temp_display),
         html.Div(" · ".join(p for p in parts if p), className="hero-sub"),
     ]
 
@@ -608,7 +624,7 @@ def light_card(record, history):
     return trend_card(
         [
             card_cap("sun", "Light", trends=True),
-            html.Div([fmt(lux, 0), html.Span(" lx", className="unit")], className="big"),
+            html.Div([thousands(lux) if is_number(lux) else DASH, html.Span(" lx", className="unit")], className="big"),
             html.Div(
                 [
                     html.Div(arc_children, className="sunpath", **{"aria-hidden": "true"}),
@@ -685,3 +701,34 @@ def toggle_modal(_opens, _close, _backdrop):
 
 
 register_trend_callbacks(MODAL_PREFIX)
+
+
+@callback(
+    Output("sky-icon-data", "data"),
+    Input("app-root", "className"),
+)
+def update_sky_icon(class_name):
+    """The icon picked in app.update_scene (an "icon-..." class), drawn
+    as an image; the moon in its phase right now."""
+    key = sky_icon.key_from_class(class_name)
+    if key is None:
+        return None
+    phase = sky_icon.moon_phase(datetime.now(timezone.utc))
+    return {"src": sky_icon.icon_src(key, phase), "alt": sky_icon.icon_label(key, phase)}
+
+
+# In the browser, so the icon reappears at once when the temperature
+# block is redrawn every two minutes, with no round trip to the server.
+clientside_callback(
+    """
+    function (data, _hero) {
+        if (!data || !data.src) { return ["", "", "sky-icon is-hidden"]; }
+        return [data.src, data.alt, "sky-icon"];
+    }
+    """,
+    Output("sky-icon", "src"),
+    Output("sky-icon", "alt"),
+    Output("sky-icon", "className"),
+    Input("sky-icon-data", "data"),
+    Input("now-hero", "children"),
+)

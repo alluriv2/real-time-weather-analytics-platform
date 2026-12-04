@@ -199,3 +199,27 @@ class TimeTextTests(unittest.TestCase):
         from datetime import datetime
         from weather_platform.dashboard.trends import time_text
         self.assertEqual(time_text(datetime(2025, 12, 10, 9, 0), "year"), "Dec 10, 2025, 9:00 AM")
+
+
+class LightInThousandsTests(unittest.TestCase):
+    def test_value_text_uses_k_for_light_only(self):
+        from weather_platform.dashboard.trends import value_text
+        self.assertEqual(value_text("lux", 12345), "12.3K lx")
+        self.assertEqual(value_text("lux", 450), "450 lx")
+        self.assertEqual(value_text("pressure", 1016.54), "1016.5 hPa")
+
+    def test_light_chart_ticks_and_hover_use_k(self):
+        frame = year_frame("lux")
+        frame["lux"] = frame["lux"] * 2000  # up to 46,000 lx
+        for window in ("day", "month"):
+            figure = build_figure(frame, "lux", window)
+            self.assertIn("20K", list(figure.layout.yaxis.ticktext))
+            hovers = [trace.hovertemplate for trace in figure.data if trace.hovertemplate]
+            self.assertTrue(all("customdata" in hover for hover in hovers))
+
+    def test_light_difference_column_uses_k(self):
+        from weather_platform.dashboard.trends import table_data
+        frame = year_frame("lux")
+        frame.loc[frame["station"] == EAST_STREET_STATION, "lux"] += 1500
+        data = table_data(frame, "lux", "day")
+        self.assertEqual(data["rows"][0]["diff"], "+1.5K lx")
