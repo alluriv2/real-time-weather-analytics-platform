@@ -244,12 +244,12 @@ class LiveBadgeTests(unittest.TestCase):
     def test_fresh_shows_time_and_age(self):
         from weather_platform.dashboard.common import live_badge_text
         when = datetime(2026, 12, 4, 11, 42)
-        self.assertEqual(live_badge_text("fresh", when, 180), "Live · last reading Dec 4, 11:42 AM · 3 min ago")
-        self.assertEqual(live_badge_text("fresh", when, 30), "Live · last reading Dec 4, 11:42 AM · just now")
+        self.assertEqual(live_badge_text("fresh", when, 180), "Live · Last Updated Dec 4, 11:42 AM · 3 min ago")
+        self.assertEqual(live_badge_text("fresh", when, 30), "Live · Last Updated Dec 4, 11:42 AM · just now")
 
     def test_delayed_keeps_the_time(self):
         from weather_platform.dashboard.common import live_badge_text
-        self.assertEqual(live_badge_text("delayed", datetime(2026, 12, 4, 9, 5)), "Data delayed · last reading Dec 4, 9:05 AM")
+        self.assertEqual(live_badge_text("delayed", datetime(2026, 12, 4, 9, 5)), "Data delayed · Last Updated Dec 4, 9:05 AM")
         self.assertEqual(live_badge_text("delayed", None), "Data delayed")
         self.assertEqual(live_badge_text("unreachable", None), "API unreachable")
 
@@ -262,3 +262,39 @@ class LiveBadgeTests(unittest.TestCase):
         }
         self.assertEqual(newest_reading_time(records), datetime(2026, 12, 4, 11, 42))
         self.assertIsNone(newest_reading_time({}))
+
+
+class ThousandsTests(unittest.TestCase):
+    """Light readings: full number below 1,000, 'K' with one decimal above."""
+
+    def test_below_a_thousand_is_the_full_number(self):
+        from weather_platform.dashboard.common import thousands
+        self.assertEqual(thousands(0), "0")
+        self.assertEqual(thousands(0.4), "0")
+        self.assertEqual(thousands(450.2), "450")
+        self.assertEqual(thousands(999.4), "999")
+
+    def test_a_thousand_and_up_is_k_with_one_decimal(self):
+        from weather_platform.dashboard.common import thousands
+        self.assertEqual(thousands(999.6), "1.0K")
+        self.assertEqual(thousands(1000), "1.0K")
+        self.assertEqual(thousands(8432), "8.4K")
+        self.assertEqual(thousands(12345), "12.3K")
+        self.assertEqual(thousands(98765), "98.8K")
+
+    def test_signed_difference_in_thousands(self):
+        from weather_platform.dashboard.common import signed_thousands
+        self.assertEqual(signed_thousands(1234, " lx"), "+1.2K lx")
+        self.assertEqual(signed_thousands(-450.3, " lx"), "−450 lx")
+        self.assertEqual(signed_thousands(-0.4, " lx"), "0 lx")
+        self.assertEqual(signed_thousands(-12345, " lx"), "−12.3K lx")
+
+    def test_ticks_are_round_and_cover_the_top(self):
+        from weather_platform.dashboard.common import thousands_ticks
+        values, labels = thousands_ticks(43000)
+        self.assertEqual(values[0], 0)
+        self.assertGreaterEqual(values[-1], 43000)
+        self.assertEqual(labels[:3], ["0", "20K", "40K"])
+        values, labels = thousands_ticks(900)
+        self.assertEqual(labels[:3], ["0", "250", "500"])
+        self.assertEqual(thousands_ticks(0), ([0.0], ["0"]))

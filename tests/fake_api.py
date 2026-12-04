@@ -11,8 +11,8 @@ the real API, with made-up but realistic readings for both stations:
 Nothing here touches a database or the real API. Pick the sky scene to
 preview with FAKE_SCENE (default: day):
 
-    day, dawn, dusk (or evening), night, rain, drizzle, snow, fog,
-    overcast, live
+    day, morning, afternoon, partly, dawn, dusk (or evening), night,
+    night-rain, rain, drizzle, snow, fog, overcast, live
 
 "live" follows the real clock in New York time (FAKE_TZ to change it):
 the data runs up to the current minute, so the sky changes through the
@@ -46,7 +46,11 @@ PORT = int(os.getenv("FAKE_API_PORT", "8000"))
 # The moment "now" is in each scene: a time of day that suits it.
 SCENE_TIMES = {
     "day": (13, 20),
+    "morning": (9, 10),     # clear: the warmer morning sun
+    "afternoon": (15, 40),  # clear: the warmer afternoon sun
+    "partly": (12, 30),     # daylight dimmed by passing cloud
     "night": (2, 10),
+    "night-rain": (2, 10),  # steady rain in the dark
     "rain": (15, 5),
     "drizzle": (10, 30),
     "snow": (11, 40),
@@ -152,7 +156,8 @@ def sample(station: str, t: datetime, minutes: float = 1.0) -> dict:
     seed = offset * 10
     season = math.cos((t.timetuple().tm_yday - 15) / 365 * 2 * math.pi)  # 1 in mid-January
 
-    base = 52 - 20 * season + (-20 if SCENE == "snow" else 0)
+    # Snow needs freezing air; night rain a mild night, so it stays rain.
+    base = 52 - 20 * season + {"snow": -20, "night-rain": 12}.get(SCENE, 0)
     temperature = (
         base
         + offset * (0.3 + 1.1 * math.sin(days / 2.3))  # the gap between stations drifts, sometimes flips
@@ -198,9 +203,9 @@ def sample(station: str, t: datetime, minutes: float = 1.0) -> dict:
     # The scene shapes the last few hours.
     recent = _minutes_before_now(t)
     if 0 <= recent <= 180:
-        if SCENE not in ("rain", "drizzle", "snow", "live"):
+        if SCENE not in ("rain", "night-rain", "drizzle", "snow", "live"):
             rain_per_minute = 0.0  # keep dry scenes dry right now
-        if SCENE == "rain":
+        if SCENE in ("rain", "night-rain"):
             # Steady rain for the whole three hours, about 0.2-0.3 in/h.
             lux *= 0.25
             humidity = max(humidity, 93 + 3 * _wobble(t, seed + 5))
@@ -220,7 +225,13 @@ def sample(station: str, t: datetime, minutes: float = 1.0) -> dict:
             lux *= 0.3
         elif SCENE == "overcast":
             lux *= 0.2
-        elif SCENE in ("day",) and day % 4 == 0:
+        elif SCENE == "partly":
+            # Half the light of a clear day: dimmer than clear, brighter
+            # than overcast, so the dashboard shows its partly cloudy sun.
+            if day % 4 == 0:
+                lux /= 0.35
+            lux *= 0.5
+        elif SCENE in ("day", "morning", "afternoon") and day % 4 == 0:
             lux /= 0.35  # keep the preview day bright
 
     return {

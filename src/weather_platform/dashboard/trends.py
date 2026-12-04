@@ -20,7 +20,10 @@ from weather_platform.dashboard.common import (
     fetch_history,
     paginate,
     signed_difference,
+    signed_thousands,
     station_label,
+    thousands,
+    thousands_ticks,
 )
 
 
@@ -53,7 +56,14 @@ def value_text(metric, value):
     config = METRIC_CONFIG[metric]
     if value is None or pd.isna(value):
         return "—"
+    if metric == "lux":
+        return f"{thousands(value)}{config['short']}"
     return f"{value:.{config['decimals']}f}{config['short']}"
+
+
+def hover_texts(values):
+    """Light readings as hover text, e.g. ['450', '12.3K'] (blank when missing)."""
+    return ["" if pd.isna(v) else thousands(v) for v in values]
 
 
 def time_text(timestamp, window=None):
@@ -141,8 +151,16 @@ def add_daily_traces(figure, daily, metric):
         figure.add_trace(go.Scatter(
             x=rows["bucket_ts"], y=rows[metric], name=name, mode="lines",
             line={"color": color, "width": 2, "shape": "spline", "smoothing": 0.4},
-            customdata=rows[["low", "high"]].to_numpy(),
+            customdata=(
+                list(zip(hover_texts(rows[metric]), hover_texts(rows["low"]), hover_texts(rows["high"])))
+                if metric == "lux"
+                else rows[["low", "high"]].to_numpy()
+            ),
             hovertemplate=(
+                f"{name}: <b>%{{customdata[0]}} {config['unit']}</b> average"
+                f" · %{{customdata[1]}}–%{{customdata[2]}}<extra></extra>"
+                if metric == "lux"
+                else
                 f"{name}: <b>%{{y:.{places}f}} {config['unit']}</b> average"
                 f" · %{{customdata[0]:.{places}f}}–%{{customdata[1]:.{places}f}}<extra></extra>"
             ),
@@ -180,6 +198,13 @@ def build_figure(frame, metric, window=None):
                 x=rows["bucket_ts"], y=rows[metric], name=name,
                 marker={"color": color, "line": {"width": 0}}, opacity=0.9,
                 hovertemplate=hover,
+            ))
+        elif metric == "lux":
+            figure.add_trace(go.Scatter(
+                x=rows["bucket_ts"], y=rows[metric], name=name, mode="lines",
+                line={"color": color, "width": 2.5, "shape": "spline", "smoothing": 0.4},
+                customdata=hover_texts(rows[metric]),
+                hovertemplate=f"{name}: <b>%{{customdata}} {config['unit']}</b><extra></extra>",
             ))
         else:
             figure.add_trace(go.Scatter(
@@ -239,6 +264,15 @@ def style_figure(figure, metric):
         ticksuffix=config["short"] if metric in ("temperature", "humidity") else "",
         rangemode="tozero" if config.get("zero") else "normal",
     )
+    if metric == "lux":
+        # Light ticks read like the values: '500', '20K', '2.5K'.
+        top = max(
+            (float(pd.Series(trace.y).max()) for trace in figure.data
+             if trace.y is not None and len(trace.y) and pd.Series(trace.y).notna().any()),
+            default=0.0,
+        )
+        values, labels = thousands_ticks(top)
+        figure.update_yaxes(tickmode="array", tickvals=values, ticktext=labels)
     return figure
 
 
@@ -321,11 +355,12 @@ def table_data(frame, metric, window):
         }
         if compare:
             a, b = values.get(stations[0]), values.get(stations[1])
-            row["diff"] = (
-                signed_difference(b - a, config["decimals"], config["short"])
-                if pd.notna(a) and pd.notna(b)
-                else "—"
-            )
+            if pd.isna(a) or pd.isna(b):
+                row["diff"] = "—"
+            elif metric == "lux":
+                row["diff"] = signed_thousands(b - a, config["short"])
+            else:
+                row["diff"] = signed_difference(b - a, config["decimals"], config["short"])
         rows.append(row)
 
     return {
