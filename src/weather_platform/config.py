@@ -120,6 +120,30 @@ API_BASE_URL = os.getenv(
     f"http://{API_HOST}:{API_PORT}",
 )
 
+# Tables the API reads. The defaults are the live tables; the medallion
+# API (api-v2) points these at the gold and ops schemas instead.
+API_LATEST_TABLE = os.getenv(
+    "API_LATEST_TABLE",
+    "weather_latest",
+)
+
+API_AGGREGATES_TABLE = os.getenv(
+    "API_AGGREGATES_TABLE",
+    "weather_aggregates",
+)
+
+API_INGESTION_STATE_TABLE = os.getenv(
+    "API_INGESTION_STATE_TABLE",
+    "ingestion_state",
+)
+
+# "legacy": /ingestion-status reports the old watermark table.
+# "medallion": it reports the medallion pipeline's progress instead.
+API_INGESTION_STATUS_MODE = os.getenv(
+    "API_INGESTION_STATUS_MODE",
+    "legacy",
+)
+
 
 # ---------------------------------------------------------
 # Dash

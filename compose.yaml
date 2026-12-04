@@ -104,6 +104,31 @@ services:
     mem_limit: 160m
     profiles: [medallion]
 
+  # Same API code as the live api, reading the gold and ops tables in
+  # postgres-v2. Not published; reach it from the compose network as
+  # http://api-v2:8000 (compare: see weather_platform/medallion/compare_api.py).
+  api-v2:
+    <<: *weather-service
+    command: [uvicorn, weather_platform.api:app, --host, 0.0.0.0, --port, "8000"]
+    environment:
+      POSTGRES_HOST: ${POSTGRES_V2_HOST:-postgres-v2}
+      POSTGRES_PORT: ${POSTGRES_V2_PORT:-5432}
+      API_LATEST_TABLE: gold.weather_latest
+      API_AGGREGATES_TABLE: gold.weather_aggregates
+      API_INGESTION_STATE_TABLE: ops.ingestion_state
+      API_INGESTION_STATUS_MODE: medallion
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://localhost:8000/health", timeout=5)']
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    mem_limit: 160m
+    profiles: [medallion]
+
   # One-off: sends the full station history to the raw topic.
   # Run by hand, once: docker compose --profile medallion-backfill run --rm backfill-v2
   backfill-v2:

@@ -78,6 +78,8 @@ if [[ "$ENABLE_MEDALLION" == true ]]; then
     docker compose --profile medallion up -d silver-v2
     echo "==> Starting the gold refresh"
     docker compose --profile medallion up -d gold-v2
+    echo "==> Starting the medallion API"
+    docker compose --profile medallion up -d api-v2
     echo "    (Full history, once: docker compose --profile medallion-backfill run --rm backfill-v2)"
 fi
 if [[ "$ENABLE_TOOLS" == true ]]; then
