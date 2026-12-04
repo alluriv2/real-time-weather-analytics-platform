@@ -180,6 +180,32 @@ CONSUMER_STALL_TIMEOUT_SECONDS = max(
     float(os.getenv("CONSUMER_STALL_TIMEOUT_SECONDS", "300")),
 )
 
+
+# ---------------------------------------------------------
+# Medallion pipeline (Kafka)
+# ---------------------------------------------------------
+# The bronze consumer reads the live topic plus a separate backfill
+# topic, under its own consumer group so the live consumer is unaffected.
+
+MEDALLION_BACKFILL_TOPIC = os.getenv(
+    "MEDALLION_BACKFILL_TOPIC",
+    "weather-backfill-v2",
+)
+
+MEDALLION_KAFKA_TOPICS = [
+    topic.strip()
+    for topic in os.getenv(
+        "MEDALLION_KAFKA_TOPICS",
+        f"{KAFKA_TOPIC},{MEDALLION_BACKFILL_TOPIC}",
+    ).split(",")
+    if topic.strip()
+]
+
+MEDALLION_CONSUMER_GROUP = os.getenv(
+    "MEDALLION_CONSUMER_GROUP",
+    "weather-bronze-v2",
+)
+
 # /health/data reports unhealthy when the newest write to weather_latest
 # is older than this.
 DATA_STALE_SECONDS = max(

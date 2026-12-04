@@ -72,6 +72,8 @@ if [[ "$ENABLE_MEDALLION" == true ]]; then
     echo "==> Starting the medallion database and creating its schemas"
     docker compose --profile medallion up -d --wait postgres-v2
     docker compose --profile medallion run --rm medallion-init
+    echo "==> Starting the bronze consumer"
+    docker compose --profile medallion up -d consumer-v2
 fi
 if [[ "$ENABLE_TOOLS" == true ]]; then
     echo "==> Starting Kafka UI"

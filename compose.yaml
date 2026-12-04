@@ -64,6 +64,17 @@ services:
     mem_limit: 128m
     profiles: [medallion]
 
+  consumer-v2:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.bronze_consumer]
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    mem_limit: 192m
+    profiles: [medallion]
+
   kafka:
     image: apache/kafka:4.3.1
     environment:
