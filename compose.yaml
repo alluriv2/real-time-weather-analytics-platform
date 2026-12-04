@@ -187,6 +187,10 @@ services:
   dashboard:
     <<: *weather-service
     command: [gunicorn, --bind, "0.0.0.0:8050", --workers, "1", --threads, "2", --timeout, "120", weather_platform.dashboard.app:server]
+    environment:
+      # Which API the dashboard reads. Unset: the same as before (API_BASE_URL
+      # from .env). Switch to the medallion API with DASHBOARD_API_URL=http://api-v2:8000
+      API_BASE_URL: ${DASHBOARD_API_URL:-${API_BASE_URL:-http://api:8000}}
     depends_on:
       api:
         condition: service_healthy
