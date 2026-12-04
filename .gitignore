@@ -16,6 +16,7 @@ spark/
 # Editors and operating systems
 .vscode/
 .DS_Store
+._*
 
 # Logs and runtime data
 *.log

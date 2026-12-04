@@ -41,6 +41,38 @@ POSTGRES_CONFIG = {
 
 
 # ---------------------------------------------------------
+# PostgreSQL v2 (medallion pipeline)
+# ---------------------------------------------------------
+# Credentials default to the live database's values so .env needs
+# no new secrets; only the host and port differ.
+
+POSTGRES_V2_CONFIG = {
+    "host": os.getenv(
+        "POSTGRES_V2_HOST",
+        "postgres-v2",
+    ),
+    "port": int(
+        os.getenv(
+            "POSTGRES_V2_PORT",
+            "5432",
+        )
+    ),
+    "dbname": os.getenv(
+        "POSTGRES_V2_DB",
+        POSTGRES_CONFIG["dbname"],
+    ),
+    "user": os.getenv(
+        "POSTGRES_V2_USER",
+        POSTGRES_CONFIG["user"],
+    ),
+    "password": os.getenv(
+        "POSTGRES_V2_PASSWORD",
+        POSTGRES_CONFIG["password"],
+    ),
+}
+
+
+# ---------------------------------------------------------
 # Weather Stations
 # ---------------------------------------------------------
 

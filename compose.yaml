@@ -30,6 +30,40 @@ services:
     restart: unless-stopped
     networks: [weather]
 
+  # -------------------------------------------------------
+  # Medallion pipeline (profile: medallion). Runs beside the
+  # live stack and never touches the live postgres service.
+  # -------------------------------------------------------
+  postgres-v2:
+    image: postgres:17
+    env_file: [.env]
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - ./local-data/postgres-v2:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_V2_LOCAL_PORT:-55432}:5432"
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    mem_limit: 320m
+    restart: unless-stopped
+    networks: [weather]
+    profiles: [medallion]
+
+  medallion-init:
+    <<: *weather-service
+    command: [python, -m, weather_platform.medallion.schema]
+    depends_on:
+      postgres-v2:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 128m
+    profiles: [medallion]
+
   kafka:
     image: apache/kafka:4.3.1
     environment:
