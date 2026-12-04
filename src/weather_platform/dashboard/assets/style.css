@@ -423,71 +423,91 @@ a { color: inherit; text-decoration: none; }
 ._dash-loading { color: var(--ink-mute); }
 
 /* ---------------------------------------------------------
-   Single screen: on laptop and desktop windows each page fits
-   the window exactly, with no page scroll. Smaller windows fall
-   back to the normal stacked, scrolling layout.
+   Single screen: from iPad width (768 px) up, each page fits the
+   window exactly, whatever its height, with no page scroll. Sizes
+   follow the window height (vh) between a floor and a ceiling.
+   Narrower than an iPad (phones): the stacked, scrolling layout.
    --------------------------------------------------------- */
 
-@media (min-width: 900px) and (min-height: 700px) {
-  .shell { height: 100vh; display: flex; flex-direction: column; padding: 16px 32px 12px; }
+@media (min-width: 768px) {
+  .shell { height: 100vh; display: flex; flex-direction: column; padding: clamp(8px, 2vh, 16px) clamp(20px, 2.6vw, 32px) clamp(6px, 1.4vh, 12px); }
+  .topbar { flex-wrap: nowrap; gap: 16px; }
+  .live { white-space: nowrap; }
   .shell > .topbar { flex: none; }
   .shell > .topbar + div,
   #_pages_content,
   .now-page,
   .trend-page { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .foot { flex: none; margin-top: 10px; font-size: 12px; }
+  .seg label { min-height: clamp(30px, 5vh, 40px); padding-top: clamp(4px, 1vh, 9px); padding-bottom: clamp(4px, 1vh, 9px); }
 
   /* Now: temperature and 24-hour graph side by side, cards fill the rest */
-  .now-top { flex: none; display: grid; grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); gap: 16px; margin: 16px 0; }
+  .now-top { flex: none; display: grid; grid-template-columns: minmax(240px, 360px) minmax(0, 1fr); gap: clamp(8px, 1.8vh, 16px); margin: clamp(6px, 1.8vh, 16px) 0; }
   .hero { padding: 0; justify-content: center; }
-  .hero-temp { font-size: clamp(84px, 8vw, 116px); }
-  .hero-sub { font-size: 17px; text-wrap: balance; }
-  .hero-hl { font-size: 15px; }
-  .daycard { margin: 0; padding: 16px 22px 14px; }
-  .cards { flex: 1; min-height: 0; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 16px; }
-  .card { min-height: 0; padding: 16px 20px; gap: 8px; overflow: hidden; }
+  .hero-loc { font-size: clamp(12px, 1.9vh, 15px); }
+  .hero-temp { margin-top: 0; font-size: clamp(44px, 12.5vh, 116px); }
+  .hero-sub { margin-top: 0; font-size: clamp(13px, 2.1vh, 17px); text-wrap: balance; }
+  .hero-hl { margin-top: 2px; font-size: clamp(12px, 1.8vh, 15px); }
+  .daycard { margin: 0; padding: clamp(8px, 1.8vh, 16px) 22px clamp(6px, 1.5vh, 14px); }
+  .daycard-head { padding-bottom: clamp(4px, 1.2vh, 12px); }
+  #day-graph { height: clamp(44px, 12vh, 110px) !important; margin-top: clamp(4px, 1.2vh, 14px) !important; }
+  .hours { margin-top: clamp(4px, 1vh, 10px); }
+  .hour-t { font-size: clamp(10px, 1.5vh, 12px); }
+  .hour-v { font-size: clamp(12px, 2vh, 16px); margin-top: 0; }
+
+  .cards { flex: 1; min-height: 0; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: clamp(8px, 1.8vh, 16px); }
+  .card { min-height: 0; padding: clamp(8px, 1.8vh, 16px) clamp(12px, 1.6vw, 20px); gap: clamp(2px, 0.9vh, 8px); overflow: hidden; }
   .card > * { flex-shrink: 0; }
   .card > .strip, .card > .sunbox { flex-shrink: 1; }
+  .cap { font-size: clamp(10px, 1.5vh, 12px); }
+  .card-more { font-size: clamp(11px, 1.6vh, 13px); }
+  .big { font-size: clamp(26px, 5.2vh, 48px); }
+  .unit { font-size: 0.5em; }
+  .note { font-size: clamp(11px, 1.75vh, 14px); }
+  .scale-labels, .strip-labels, .sun-times { font-size: clamp(10px, 1.45vh, 12px); }
+  .compass { width: min(44%, clamp(64px, calc(30vh - 90px), 170px)); }
+  .compass .pt { font-size: clamp(10px, 1.6vh, 14px); }
+  .gauge-box { --gauge: clamp(60px, calc(30vh - 110px), 152px); row-gap: 2px; }
+  .card .strip { min-height: clamp(6px, 2.5vh, 40px); max-height: clamp(24px, 9vh, 88px); }
+  .card .strip-rain { max-height: clamp(28px, 11vh, 110px); }
+  .sunbox { min-height: clamp(30px, 6vh, 64px); max-height: clamp(44px, 14vh, 130px); margin-top: clamp(2px, 1vh, 10px); }
+  .sunpath { min-height: 20px; }
+  .light-notes { padding-top: clamp(2px, 0.8vh, 8px); }
 
   /* Trends: chart or table fills the space under the stats */
-  .trend-head { padding: 16px 0 12px; }
-  .title { font-size: clamp(40px, 4.5vw, 56px); }
-  .chips { margin-bottom: 12px; }
-  .chart-card { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px 22px 10px; }
-  .stats { flex: none; padding-bottom: 12px; }
-  .view-switch { margin: 8px 0 0; }
-  .view-switch label { padding-top: 6px; padding-bottom: 6px; }
+  .trend-head { padding: clamp(6px, 1.8vh, 16px) 0 clamp(4px, 1.4vh, 12px); gap: 12px; }
+  .eyebrow { font-size: clamp(12px, 1.9vh, 15px); }
+  .title { font-size: clamp(30px, 6vh, 56px); }
+  .chips { margin-bottom: clamp(4px, 1.4vh, 12px); }
+  .chip { padding: clamp(4px, 0.9vh, 9px) 14px; font-size: clamp(12px, 1.8vh, 14px); }
+  .chart-card { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: clamp(8px, 1.8vh, 16px) 22px clamp(4px, 1vh, 10px); }
+  .stats { flex: none; padding-bottom: clamp(4px, 1.4vh, 12px); }
+  .stat-value { font-size: clamp(18px, 3.3vh, 30px); }
+  .stat-label, .stat-sub { font-size: clamp(11px, 1.7vh, 14px); }
+  .view-switch { margin: clamp(4px, 0.9vh, 8px) 0 0; }
+  .view-switch label { padding-top: 4px; padding-bottom: 4px; }
   .chart-area { flex: 1; min-height: 0; height: auto; }
   .table-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .table-wrap { flex: 1; min-height: 0; overflow: auto; }
   .table-foot { flex: none; }
-  .data-table th { padding: 6px 12px; }
-  .data-table td { padding: 6px 12px; }
+  .data-table th, .data-table td { padding: clamp(3px, 0.7vh, 6px) 12px; }
 }
 
-/* Shorter laptop windows: tighten spacing so everything still fits. */
-@media (min-width: 900px) and (min-height: 700px) and (max-height: 800px) {
+/* Portrait windows (iPad upright): two columns of cards in three rows. */
+@media (min-width: 768px) and (max-aspect-ratio: 1/1) {
+  .hours > div:nth-child(even):not(:last-child) { display: none; }
+  .hours { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .compass { width: min(44%, clamp(64px, calc(14vh - 10px), 170px)); }
+  .gauge-box { --gauge: clamp(60px, calc(11vh - 30px), 140px); }
+  .live { font-size: 12px; }
+  .brand { font-size: 17px; }
+  .sunbox { max-height: clamp(44px, 7vh, 100px); }
+  .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(3, minmax(0, 1fr)); }
+}
+
+/* Short windows: the footer line is the first thing to go. */
+@media (min-width: 768px) and (max-height: 800px) {
   .foot { display: none; }
-  .now-top { margin: 12px 0; }
-  .hero-temp { font-size: clamp(72px, 7vw, 96px); }
-  .daycard { padding: 12px 20px 10px; }
-  .cards { gap: 12px; }
-  .card { padding: 12px 18px; gap: 6px; }
-  .big { font-size: 40px; }
-  .compass { width: clamp(120px, 40%, 140px); }
-  .gauge-box { --gauge: 96px; row-gap: 2px; }
-  .card .strip { min-height: 20px; }
-  .sunbox { max-height: 90px; }
-  .strip { max-height: 56px; }
-  .strip-rain { max-height: 64px; }
-  .trend-head { padding: 10px 0 8px; }
-  .title { font-size: clamp(36px, 4vw, 44px); }
-  .chips { margin-bottom: 8px; }
-  .chip { padding: 6px 14px; }
-  .chart-card { padding: 12px 20px 6px; }
-  .stats { padding-bottom: 8px; }
-  .stat-value { font-size: 24px; }
-  .data-table th, .data-table td { padding: 4px 12px; }
 }
 
 /* ---------------------------------------------------------
@@ -513,16 +533,6 @@ a { color: inherit; text-decoration: none; }
 .modal-panel .table-foot { flex: none; }
 .modal-panel .data-table th, .modal-panel .data-table td { padding: 6px 12px; }
 body:has(.modal.open) { overflow: hidden; }
-
-/* Compact layout, shortest windows (700-730 px): keep the gauge small so the notes fit. */
-@media (min-width: 900px) and (min-height: 700px) and (max-height: 730px) {
-  .gauge-box { --gauge: 84px; }
-}
-
-/* Compact layout, taller half (750-800 px): room for a bigger pressure gauge. */
-@media (min-width: 900px) and (min-height: 750px) and (max-height: 800px) {
-  .gauge-box { --gauge: 120px; }
-}
 
 @media (max-height: 800px) {
   .modal { padding: 20px; }
