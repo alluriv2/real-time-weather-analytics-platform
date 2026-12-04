@@ -14,13 +14,14 @@
 
 **Live dashboard:** [weather.alluriv.dev](https://weather.alluriv.dev)
 
-![Dashboard showing current temperature, wind, rainfall, humidity, pressure and light readings for a selected station](images/current_conditions.png)
+![Dashboard for the East Street station at night: current temperature with a moon icon, a 24-hour temperature curve, and cards for wind speed, wind direction, humidity, pressure, rainfall and light](images/current_conditions.png)
 
 ## At a glance
 
 | | |
 |---|---|
 | **What it does** | Collects historical and live weather-station telemetry, keeps every raw station line, cleans it into one reading per minute, builds day, week, month and year aggregates, and serves current conditions and historical trends through FastAPI and a Plotly Dash dashboard |
+| **Dashboard** | A single-screen "Now" view for each station: the live temperature, a 24-hour curve and six cards (wind speed, wind direction, humidity, pressure, rainfall, light). The background sky and a sun or moon icon follow the newest readings and the time of day. A trends pop-up offers 24-hour, 7-day, 30-day and 1-year windows, both stations side by side, a chart or a paged table, and a CSV download. The layout fits any window from iPad width up and stacks on phones |
 | **Architecture** | A medallion pipeline on one AWS Lightsail instance with Docker Compose: raw producer, Kafka, bronze consumer, silver and gold transforms, PostgreSQL, API, dashboard and Nginx. Prometheus, Grafana and Kafka UI are optional |
 | **Data flow** | Station log files → raw producer → Kafka → bronze (exact lines) → silver (parsed, flagged, deduplicated) → gold (dashboard tables) → API → dashboard. Historical and live lines take the same path (see [Medallion pipeline](#medallion-pipeline)) |
 | **Delivery guarantees** | At-least-once delivery with idempotent writes. The bronze consumer commits its PostgreSQL transaction before the Kafka offsets, and bronze is unique per station, file and line, so a replayed message changes nothing |
@@ -28,14 +29,15 @@
 | **Data freshness** | A consumer watchdog restarts a consumer that loses its Kafka group, and `/health/data` returns 503 when the newest reading is stale, so an external uptime monitor can catch a silent data stall |
 | **Data quality** | Bad readings are kept and labelled instead of being averaged into charts: calm wind, impossible values and unparseable lines each have an explicit rule |
 | **CI/CD** | GitHub Actions runs a syntax check, unit tests, Compose validation and an image build on every push and pull request. When CI passes on `main`, a second workflow deploys to Lightsail over SSH with a fast-forward-only pull |
+| **Testing** | 229 unit tests run in CI. A fake API (`tests/fake_api.py`) serves 24 hours of made-up readings in 13 scenes (dawn, day, dusk, overcast, rain, snow, fog, night) so every dashboard state can be checked locally before release |
 | **Security** | Secrets stay out of Git (server-managed `.env`, GitHub Secrets). The server uses a read-only deploy key and a pinned SSH host key. Only HTTP, HTTPS and SSH are open. PostgreSQL and Kafka are private. HTTPS comes from Let's Encrypt, and Prometheus and Kafka UI sit behind authentication |
 | **Stack** | Python 3.12 · Apache Kafka · PostgreSQL · FastAPI · Plotly Dash · Gunicorn · Nginx · Docker Compose · AWS Lightsail · GitHub Actions · Prometheus · Grafana |
 
 ## Screenshots
 
-| Historical trends | Kafka UI |
+| Trends pop-up | Kafka UI |
 |---|---|
-| ![Humidity trends for all stations over one year with 24-hour, 1-week, 1-month and 1-year windows](images/trends.png) | ![Kafka UI listing weather observation events keyed by station and timestamp](images/kafka_ui.png) |
+| ![Wind speed trends for both stations over the last 24 hours, with high and low values, station and time-window selectors, and chart and table views](images/trends.png) | ![Kafka UI listing weather observation events keyed by station and timestamp](images/kafka_ui.png) |
 
 ## Overview
 
