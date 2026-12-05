@@ -61,7 +61,7 @@ Python 3.12 · Apache Kafka · PostgreSQL · FastAPI · Plotly Dash · Gunicorn 
 
 ## Technical documentation
 
-The [Technical Guide](docs/TECHNICAL.md) covers the architecture, the medallion pipeline, delivery guarantees, configuration, running it locally, deployment to AWS Lightsail, operations and CI/CD.
+The [Technical Guide](docs/TECHNICAL.md) is a system-design description: requirements, architecture, data model, reliability and trade-offs. The [Deployment and Operations Guide](docs/DEPLOYMENT.md) covers configuration, running it locally, deployment to AWS Lightsail, operations and CI/CD.
 
 ## License
 
